@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+state.json
+wallet.json
+.api_payer
+.pytest_cache/
+.bot.lock
+idls/openapi.json
+*.bak.*
+bot.log
+.DS_Store

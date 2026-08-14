@@ -1,0 +1,237 @@
+"""Tests for the open-position post-confirm safety net.
+
+Guarantee: once any chunk CONFIRMS on-chain, we must return success with the
+confirmed position(s) and never retry/report a plain failure — so a caller can't
+duplicate an already-created position (the Storm regression).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from solders.keypair import Keypair
+
+from meteorabot.config import Settings
+from meteorabot.store import Store
+from meteorabot.zapper import ZapOutExecutor, ZapOutError
+
+
+def make_settings(tmp_path, **kwargs):
+    defaults = dict(wallet_address="wallet", auto_zap_dry_run=True)
+    defaults.update(kwargs)
+    return Settings(**defaults)
+
+
+def _bind_methods(ex, monkeypatch, **overrides):
+    """Monkeypatch ZapOutExecutor helpers (class-level) so open_position runs fully offline."""
+    import asyncio as _asyncio
+
+    ex._op_lock = _asyncio.Lock()
+
+    async def _pool_meta(self, pool_address):
+        return {
+            "token_x": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+            "token_y": {"address": "So11111111111111111111111111111111111111112"},
+        }
+
+    async def _account_exists(self, client, address):
+        return True
+
+    async def _send_ata(self, client, keypair, owner, mint, program):
+        return None
+
+    async def _unwrap_sol(self, client, keypair, owner):
+        return None
+
+    async def _send_ix(self, client, keypair, owner, ixs, label=""):
+        return None
+
+    async def _wait_confirmation(self, client, sig):
+        return None
+
+    async def _verify_opened_funding(self, client, positions):
+        return None
+
+    async def _position_is_funded(self, addr):
+        return True
+
+    from solders.pubkey import Pubkey
+
+    async def _pool_active_bin(self, client, lb_pair):
+        return 0
+
+    async def _bitmap_addr(self, client, lb_pair):
+        return Pubkey.default()
+
+    base = {
+        "_pool_meta": _pool_meta,
+        "_account_exists": _account_exists,
+        "_send_ata": _send_ata,
+        "_unwrap_sol": _unwrap_sol,
+        "_send_ix": _send_ix,
+        "_wait_confirmation": _wait_confirmation,
+        "_verify_opened_funding": _verify_opened_funding,
+        "_position_is_funded": _position_is_funded,
+        "_pool_active_bin": _pool_active_bin,
+        "_bitmap_addr": _bitmap_addr,
+    }
+    base.update(overrides)
+    for name, fn in base.items():
+        # class-level so it always resolves through the instance
+        if hasattr(ex, name) and name in ex.__dict__:
+            del ex.__dict__[name]
+        monkeypatch.setattr(ZapOutExecutor, name, fn)
+
+    # Monkeypatch solana AsyncClient so the chunk loop's sim/send/confirm are fake.
+    async def fake_get_account_info(self, addr, commitment=None):
+        from solders.pubkey import Pubkey as _PK
+
+        class _Acc:
+            lamports = 0
+            owner = _PK.default()
+
+        class _Val:
+            value = _Acc()
+
+        return _Val()
+
+    async def fake_get_balance(self, addr, commitment=None):
+        class _V:
+            value = 10_000_000_000
+
+        return _V()
+
+    async def fake_get_latest_blockhash(self, commitment=None):
+        from solders.hash import Hash
+
+        class _V:
+            value = type("B", (), {"blockhash": Hash.default()})()
+
+        return _V()
+
+    async def fake_simulate(self, tx, commitment=None):
+        class _V:
+            value = type("S", (), {"err": None})()
+
+        return _V()
+
+    async def fake_send_raw(self, tx, opts=None):
+        return type("R", (), {"value": "sig"})()
+
+    async def fake_statuses(self, sigs):
+        return type("R", (), {"value": [type("E", (), {"err": None})()]})()
+
+    from solana.rpc import async_api as solrpc
+
+    monkeypatch.setattr(solrpc.AsyncClient, "get_account_info", fake_get_account_info)
+    monkeypatch.setattr(solrpc.AsyncClient, "get_balance", fake_get_balance)
+    monkeypatch.setattr(solrpc.AsyncClient, "get_latest_blockhash", fake_get_latest_blockhash)
+    monkeypatch.setattr(solrpc.AsyncClient, "simulate_transaction", fake_simulate)
+    monkeypatch.setattr(solrpc.AsyncClient, "send_raw_transaction", fake_send_raw)
+    monkeypatch.setattr(solrpc.AsyncClient, "get_signature_statuses", fake_statuses)
+    return ex
+
+
+async def test_open_success_single_chunk(tmp_path, monkeypatch):
+    ex = _bind_methods(ZapOutExecutor.__new__(ZapOutExecutor), monkeypatch)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq", amount_sol=0.1, strategy="bidask", bins=70
+    )
+    assert res.get("ok") is True
+    assert res.get("positions"), "expected a created position"
+
+
+async def test_open_sim_zeroliquidity_retries_then_succeeds(tmp_path, monkeypatch):
+    # First attempt: sim fails with 3007; retry re-fetches active bin and succeeds.
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    attempts = {"n": 0}
+    async def _pool_active_bin(self, client, lb_pair):
+        attempts["n"] += 1
+        return 0
+    _bind_methods(ex, monkeypatch, _pool_active_bin=_pool_active_bin)
+    # Fail the FIRST open-deposit sim (2nd simulate call overall) with ZeroLiquidity;
+    # the first simulate (wrap) passes. Retry should re-fetch active bin + succeed.
+    sims = {"n": 0}
+    async def fake_simulate(self, tx, commitment=None):
+        sims["n"] += 1
+        class _V:
+            value = type("S", (), {"err": None})()
+        if sims["n"] == 1:  # wrap sim: pass
+            _V.value = type("S", (), {"err": None})()
+        elif sims["n"] == 2:  # first open sim: ZeroLiquidity
+            _V.value = type("S", (), {"err": "InstructionErrorCustom(3007)"})()
+        else:  # retry open sim: pass
+            _V.value = type("S", (), {"err": None})()
+        return _V()
+    from solana.rpc import async_api as solrpc
+    monkeypatch.setattr(solrpc.AsyncClient, "simulate_transaction", fake_simulate)
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq", amount_sol=0.1, strategy="bidask", bins=70
+    )
+    assert attempts["n"] >= 2, "expected a retry on ZeroLiquidity"
+    assert res.get("ok") is True
+
+
+async def test_post_confirm_failure_still_success(tmp_path, monkeypatch):
+    """If chunk 1's poll times out but the position is funded on-chain, we must
+    still return success (count it confirmed) and never report failure."""
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    funded_calls = {"n": 0}
+    wait_calls = {"n": 0}
+    async def _wait_confirmation(self, client, sig):
+        wait_calls["n"] += 1
+        if wait_calls["n"] >= 2:  # deposit confirm (the 1st is the WSOL wrap)
+            raise ZapOutError("transaction did not confirm in time")
+    async def _position_is_funded(self, addr):
+        funded_calls["n"] += 1
+        return True
+    _bind_methods(ex, monkeypatch, _wait_confirmation=_wait_confirmation,
+                  _position_is_funded=_position_is_funded)
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq", amount_sol=0.1, strategy="bidask", bins=70
+    )
+    assert funded_calls["n"] >= 1, "expected the on-chain funded check to run"
+    assert res.get("ok") is True, f"expected success despite poll timeout: {res}"
+    assert res.get("positions")
+
+
+async def test_open_guard_reuses_existing_position(tmp_path, monkeypatch):
+    """Open_position must refuse to create a duplicate when a funded position
+    already exists in the pool (the definitive anti-duplication backstop)."""
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+
+    _bind_methods(ex, monkeypatch)
+    # Simulate that the wallet already holds a funded position in the pool.
+    existing = "EXISTINGPOSITION000000000000000000000000000000000000000"
+    async def _existing_pool_position(self, pool_address):
+        return existing
+    monkeypatch.setattr(ZapOutExecutor, "_existing_pool_position", _existing_pool_position)
+
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        amount_sol=0.1, strategy="bidask", bins=70,
+    )
+    assert res.get("ok") is True
+    assert res.get("reused") is True
+    assert res.get("position") == existing
+    assert res.get("positions") == [existing]

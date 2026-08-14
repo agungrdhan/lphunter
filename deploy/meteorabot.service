@@ -1,0 +1,40 @@
+# systemd unit for the Meteora DLMM bot.
+# Install: sudo cp deploy/meteorabot.service /etc/systemd/system/
+#          sudo systemctl daemon-reload
+#          sudo systemctl enable --now meteorabot
+#
+# Fast-restart design: the bot reloads ALL state (positions, PnL, wallet, AI
+# model, engine toggles) from state.json on start, so a restart is cheap and safe.
+
+[Unit]
+Description=Meteora DLMM Auto-Farm Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Change to the VPS user that owns the repo.
+User=ubuntu
+Group=ubuntu
+
+# The repo directory on the VPS.
+WorkingDirectory=/home/ubuntu/meteora-dlmm-bot
+
+# Use the project virtualenv's python.
+ExecStart=/home/ubuntu/meteora-dlmm-bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=3
+
+# Give it time to load (init store, wallet, loops).
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+# Basic hardening.
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Log to journald (view with: journalctl -u meteorabot -f).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
