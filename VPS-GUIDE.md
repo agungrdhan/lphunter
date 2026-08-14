@@ -6,6 +6,109 @@ alive, start/stop it, and update it — in plain language.
 
 ---
 
+## 🛠️ INSTALLATION — from zero to fully live
+
+Follow these in order. Copy each command, paste, press Enter. This is the
+exact path to get the bot running on a fresh VPS.
+
+### Step 0 — On your computer (do this first)
+1. Make sure your repo is pushed to GitHub (private repo `lphunter`).
+2. Create a **GitHub Personal Access Token** so the VPS can download your code:
+   - GitHub → avatar → **Settings → Developer settings → Personal access tokens
+     → Tokens (classic) → Generate new token**
+   - Name: `lphunter-vps`, Expiration: e.g. 90 days
+   - Scopes: tick **`repo`** (private repos)
+   - **Generate** → copy the token (`ghp_...`). Save it — shown only once.
+3. Keep your current `.env` values handy (see Step 4).
+
+### Step 1 — Log into the VPS (from your computer's terminal)
+```
+ssh root@<YOUR_VPS_IP>
+```
+Type `yes` if asked, then your VPS password.
+
+### Step 2 — Update system + install tools (on the VPS)
+```
+apt update
+apt upgrade -y
+apt install -y git curl python3 python3-venv python3-pip
+```
+
+### Step 3 — Download your code (with the GitHub token)
+```
+git config --global credential.helper store
+git clone https://github.com/agungrdhan/lphunter.git
+```
+When it asks for a password, **paste your GitHub token** (`ghp_...`), not your
+GitHub password.
+
+### Step 4 — Create your settings file (`.env`)
+```
+cd lphunter
+cp .env.example .env
+nano .env
+```
+Fill in these (your real values):
+- `TELEGRAM_BOT_TOKEN=...`
+- `TELEGRAM_CHAT_ID=...`
+- `WALLET_ADDRESS=...`
+- `WALLET_PASSPHRASE=<choose a strong one>`
+- `SOLANA_RPC_URL=...`
+Leave the rest at defaults.
+Save: press `Ctrl+O`, then `Enter`, then `Ctrl+X`.
+
+### Step 5 — Put your wallet keypair on the VPS
+```
+nano wallet.json
+```
+Paste your OKX wallet keypair (the array of 64 numbers starting with `[`).
+Save: `Ctrl+O`, `Enter`, `Ctrl+X`.
+> ⚠️ This is your private key. Only do this inside your SSH session.
+
+### Step 6 — Install dependencies
+```
+python3 -m venv .venv
+.venv/bin/pip install -q --upgrade pip
+.venv/bin/pip install -q -r requirements.txt
+.venv/bin/pip install -q cryptography
+```
+
+### Step 7 — Fix the service file for root, then install it
+```
+sed -i 's/User=ubuntu/User=root/; s/Group=ubuntu/Group=root/; s#/home/ubuntu/#/root/#g' deploy/meteorabot.service
+sed -i 's#/root/meteora-dlmm-bot#/root/lphunter#g' deploy/meteorabot.service
+```
+Check it's correct:
+```
+grep -E "User=|Group=|WorkingDirectory=|ExecStart=" deploy/meteorabot.service
+```
+It should show `/root/lphunter`. Then:
+```
+cp deploy/meteorabot.service /etc/systemd/system/meteorabot.service
+systemctl daemon-reload
+systemctl enable meteorabot
+systemctl start meteorabot
+```
+
+### Step 8 — Verify it's live
+```
+systemctl status meteorabot
+journalctl -u meteorabot -n 25 --no-pager
+```
+You should see `active (running)` and (a few seconds later) lines like:
+- `telegram.ext.Application: Application started`
+- `meteorabot.reconciler: reconcile pass start`
+- `meteorabot.watcher: watcher pass start`
+
+### Step 9 — Confirm on your phone
+Open Telegram → your bot. Try **📊 Positions** or `/status`. If it replies,
+**you're fully live.**
+
+> ⚠️ **Important:** stop any local (Mac) bot first, or you'll get a
+> "Conflict" error — only ONE instance can run per Telegram bot.
+
+---
+
 ## ❓ The big question: "Will it run even if I log out?"
 
 **YES.** ✅
