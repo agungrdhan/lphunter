@@ -194,10 +194,20 @@ class DiscoveryScanner:
         threshold = self.settings.volume_5m_threshold
         top_n = self.settings.volume_alert_top_n
         cooldown_s = self.settings.volume_alert_cooldown_minutes * 60
+        gmgn_min = self.settings.volume_gmgn_5m_min
         now = int(time.time())
         alerted = {
             k: v for k, v in self.store.get(VOLUME_KEY, {}).items() if now - v < cooldown_s
         }
+
+        # The GMGN 5m-volume min is a hard filter for this alert: without GMGN we
+        # cannot verify it, so keep the notification silent (no data, no alert).
+        if self.gmgn is None or not self.gmgn.enabled:
+            logger.info(
+                "volume alert skipped: GMGN not enabled (needed for GMGN 5m vol > %s)",
+                gmgn_min,
+            )
+            return
 
         try:
             data = await self._get(
@@ -233,29 +243,51 @@ class DiscoveryScanner:
                 continue
             hits.append({**pool, "volume_5m": pvol, "swing": swing})
         hits.sort(key=lambda p: p["volume_5m"], reverse=True)
-        hits = hits[:top_n]
 
-        if not hits:
+        # GMGN 5m-volume gate: only pools whose live GMGN 5m volume exceeds the
+        # configured minimum qualify, otherwise the alert stays silent.
+        gvols = await asyncio.gather(
+            *(
+                self._gmgn_vol5((p.get("token_x") or {}).get("address", ""))
+                for p in hits
+            )
+        )
+        gated = [
+            {**p, "gmgn_vol5": gv}
+            for p, gv in zip(hits, gvols)
+            if gv > gmgn_min
+        ]
+        gated.sort(key=lambda p: p["volume_5m"], reverse=True)
+        gated = gated[:top_n]
+        if not gated:
             return
 
-        for pool in hits:
+        for pool in gated:
             alerted[pool["address"]] = now
         self.store.set(VOLUME_KEY, alerted)
 
         if self.notify:
-            pools_out = hits
-            if self.gmgn is not None and self.gmgn.enabled:
-                enriched: list[dict] = []
-                for pool in hits:
-                    mint = (pool.get("token_x") or {}).get("address", "")
-                    summ = await self.gmgn.summary(mint) if mint else None
-                    enriched.append({**pool, "gmgn_vol5": (summ or {}).get("volume_5m")})
-                pools_out = enriched
             await self.notify(
                 self,
                 "volume_alert",
-                {"pools": pools_out, "threshold": avg_per_min},
+                {
+                    "pools": gated,
+                    "threshold": avg_per_min,
+                    "gmgn_threshold": gmgn_min,
+                },
             )
+
+    async def _gmgn_vol5(self, mint: str) -> float:
+        """Live GMGN 5m volume (USD) for a token mint; 0.0 if unavailable."""
+        if not mint:
+            return 0.0
+        try:
+            info = await self.gmgn.token_info(mint)
+        except Exception:  # noqa: BLE001
+            return 0.0
+        if not info:
+            return 0.0
+        return self.gmgn._num((info.get("price") or {}), "volume_5m")
 
     async def _volume5m(self, address: str):
         end = int(time.time())
@@ -279,11 +311,12 @@ class DiscoveryScanner:
 
 def format_volume_alert(payload: dict) -> str:
     avg = float(payload.get("threshold", 0))
+    gmgn_thr = float(payload.get("gmgn_threshold") or 0)
+    title = f"📈 High volume alert — avg volume > {fmt_usd(avg)}/min over last 5m"
+    if gmgn_thr:
+        title += f" · 🔥 GMGN 5m vol > {fmt_usd(gmgn_thr)}"
     pools = payload.get("pools", [])
-    lines = [
-        html_bold(f"📈 High volume alert — avg volume > {fmt_usd(avg)}/min over last 5m"),
-        "",
-    ]
+    lines = [html_bold(title), ""]
     for i, pool in enumerate(pools, start=1):
         name = pool.get("name") or token_name(pool.get("address", ""))
         vol = float(pool.get("volume_5m") or 0)

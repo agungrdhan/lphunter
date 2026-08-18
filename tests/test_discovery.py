@@ -35,6 +35,29 @@ class FakeHttp:
         return FakeResp({"data": []})
 
 
+class FakeGmgn:
+    def __init__(self, vol5, enabled=True):
+        self._vol5 = vol5
+        self.enabled = enabled
+
+    async def token_info(self, mint):
+        return {"price": {"volume_5m": self._vol5}}
+
+    def _num(self, d, *keys):
+        for k in keys:
+            v = d.get(k)
+            if v in (None, ""):
+                continue
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    async def aclose(self):
+        pass
+
+
 def make_settings(**kwargs):
     defaults = dict(
         wallet_address="w",
@@ -43,6 +66,7 @@ def make_settings(**kwargs):
         volume_avg_per_min=150.0,
         volume_alert_top_n=5,
         volume_alert_cooldown_minutes=60,
+        volume_gmgn_5m_min=75000.0,
         new_pool_tvl_threshold=10000.0,
         new_pool_fresh_minutes=30,
     )
@@ -160,20 +184,62 @@ async def test_volume_alert_and_dedupe(tmp_path):
     async def notify(scout, event, payload):
         events.append((event, payload))
 
-    settings = make_settings(volume_avg_per_min=20.0)
+    settings = make_settings(
+        volume_avg_per_min=20.0, volume_gmgn_5m_min=40000.0
+    )
     http = FakeHttp(
         pools=[pool("P1", "HOT-ONE", 1000, 0), pool("P2", "COLD-DOG", 1000, 0)],
         ohlcv_volume=5000.0,
     )
-    scout = DiscoveryScanner(settings, store, notify, http=http)
+    scout = DiscoveryScanner(
+        settings, store, notify, http=http, gmgn=FakeGmgn(vol5=80000.0)
+    )
     await scout._check_volume()
     vol = [p for e, p in events if e == "volume_alert"]
     assert len(vol) == 1
     names = [p["name"] for p in vol[0]["pools"]]
     assert "HOT-ONE" in names
+    assert all(p["gmgn_vol5"] > 40000 for p in vol[0]["pools"])
 
     await scout._check_volume()
     assert sum(1 for e, _ in events if e == "volume_alert") == 1
+
+
+async def test_volume_alert_silent_below_gmgn_gate(tmp_path):
+    store = Store(tmp_path / "state.json")
+    events = []
+
+    async def notify(scout, event, payload):
+        events.append((event, payload))
+
+    settings = make_settings(volume_avg_per_min=20.0)
+    http = FakeHttp(
+        pools=[pool("P1", "HOT-ONE", 1000, 0)],
+        ohlcv_volume=5000.0,
+    )
+    scout = DiscoveryScanner(
+        settings, store, notify, http=http, gmgn=FakeGmgn(vol5=50000.0)
+    )
+    await scout._check_volume()
+    assert not [e for e, _ in events if e == "volume_alert"]
+    assert not store.get("discovery_volume_alerts", {})
+
+
+async def test_volume_alert_silent_without_gmgn(tmp_path):
+    store = Store(tmp_path / "state.json")
+    events = []
+
+    async def notify(scout, event, payload):
+        events.append((event, payload))
+
+    settings = make_settings(volume_avg_per_min=20.0)
+    http = FakeHttp(
+        pools=[pool("P1", "HOT-ONE", 1000, 0)],
+        ohlcv_volume=5000.0,
+    )
+    scout = DiscoveryScanner(settings, store, notify, http=http)
+    await scout._check_volume()
+    assert not [e for e, _ in events if e == "volume_alert"]
 
 
 def test_new_pool_format_uses_name_not_address():

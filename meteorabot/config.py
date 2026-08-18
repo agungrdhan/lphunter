@@ -137,6 +137,9 @@ class Settings:
     volume_alert_cooldown_minutes: int = field(
         default_factory=lambda: int(os.getenv("VOLUME_ALERT_COOLDOWN_MINUTES", "5"))
     )
+    volume_gmgn_5m_min: float = field(
+        default_factory=lambda: float(os.getenv("VOLUME_GMGN_5M_MIN", "75000"))
+    )
     new_pool_tvl_threshold: float = field(
         default_factory=lambda: float(os.getenv("NEW_POOL_TVL_THRESHOLD", "10000"))
     )

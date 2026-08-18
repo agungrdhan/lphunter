@@ -973,6 +973,7 @@ class BotApp:
         if self.settings.discovery_enabled:
             lines.append("📡 Discovery alerts: ON")
             lines.append(f"   📈 5m avg volume > {fmt_usd(self.settings.volume_avg_per_min)}/min")
+            lines.append(f"   🔥 GMGN 5m vol > {fmt_usd(self.settings.volume_gmgn_5m_min)} (required)")
             lines.append(f"   🚀 New pools TVL > {fmt_usd(self.settings.new_pool_tvl_threshold)}")
         else:
             lines.append("📡 Discovery alerts: OFF")
