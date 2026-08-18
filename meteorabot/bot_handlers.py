@@ -1140,7 +1140,7 @@ class BotApp:
         if action == "home":
             await query.answer()
             await query.message.reply_text(
-                HOME_TEXT, reply_markup=self._menu_keyboard()
+                HOME_TEXT, reply_markup=self._home_keyboard()
             )
             return
         if action == "positions":
@@ -1733,10 +1733,7 @@ class BotApp:
     async def cmd_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update, context):
             return
-        await update.message.reply_text(
-            HOME_TEXT + "\n\n(menu pinned below the chat box)",
-            reply_markup=self._menu_keyboard(),
-        )
+        await update.message.reply_text(HOME_TEXT, reply_markup=self._home_keyboard())
 
     async def cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update, context):
