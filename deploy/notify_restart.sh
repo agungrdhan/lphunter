@@ -5,7 +5,7 @@
 # Reads TELEGRAM_* from the bot's .env.
 set -euo pipefail
 
-REPO_DIR="/home/ubuntu/meteora-dlmm-bot"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # auto-detect
 MSG="${1:-⚙️ Bot maintenance / deploy in progress…}"
 
 # Load .env vars (token + chat id) if present

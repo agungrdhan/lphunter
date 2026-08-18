@@ -18,7 +18,7 @@
 set -euo pipefail
 
 SERVICE="meteorabot"
-REPO_DIR="/home/ubuntu/meteora-dlmm-bot"   # = systemd WorkingDirectory
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # auto-detect; no hardcoded path
 VENV_BIN="$REPO_DIR/.venv/bin"
 KEEP_FILES="state.json .env wallet.json"
 
