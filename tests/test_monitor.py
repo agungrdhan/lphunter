@@ -512,3 +512,50 @@ async def test_rebalance_reopen_consumes_rebal_flag(tmp_path):
     )
     st = store.positions_state().get("newp") or {}
     assert st.get("used", {}).get("rebal") is True
+
+
+class FakeSkippedExecutor:
+    def __init__(self):
+        self.calls = []
+
+    async def zap_out(self, pos):
+        raise AssertionError("zap_out must not be called on a skipped rebalance")
+
+    async def rebalance(self, pos, strategy="spot", bins=50):
+        self.calls.append("rebalance")
+        return {
+            "ok": False,
+            "error": "reopen disabled; rebalance skipped — position kept",
+            "skipped": True,
+        }
+
+
+async def test_rebalance_skipped_keeps_position_and_consumes_trigger(tmp_path):
+    """When the executor skips a rebalance (reopen disabled), the position must
+    keep its capital, the trigger must be consumed (no per-scan nagging), no PnL
+    close is booked, and the notifier is told it was a skip not a failure."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    store.set_position_state(
+        "p1", {REBALANCE_KEY: True, ARMED_AT_KEY: _t.time() - 200}
+    )
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    settings = make_settings(tmp_path, auto_zap_dry_run=False)
+    api = FakeAPI([make_position(active_px=0.00037)])  # above +10% of max range
+    ex = FakeSkippedExecutor()
+    monitor = Monitor(api, store, settings, notify, zap_executor=ex)
+    await monitor.scan_once()
+
+    st = store.positions_state()["p1"]
+    assert st.get("used", {}).get("rebal") is True, "trigger must be consumed"
+    assert store.get("pnl") is None, "no close must be booked for a skip"
+    zap_results = [p for e, p in events if e == "zap_result"]
+    assert zap_results, "expected a zap_result notification"
+    assert zap_results[0]["ok"] is False
+    assert zap_results[0]["skipped_rebalance"] is True
+    assert "reopen disabled" in (zap_results[0]["error"] or "")

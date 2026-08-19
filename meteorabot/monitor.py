@@ -562,6 +562,15 @@ class Monitor:
                                 self._queue_reopen(pos, st, re_res)
                             record_close(self.store, pos)
                             self._label_ai_outcome(pos, reason)
+                        elif re_res.get("skipped"):
+                            # Config safety net: reopen is disabled so nothing was
+                            # closed and the position keeps its capital. Consume the
+                            # trigger so we don't re-fire the same rebalance every
+                            # scan, but do NOT record a close (no close happened).
+                            ok, error = False, re_res.get("error") or "rebalance skipped"
+                            used = {**used, used_key: True}
+                            st = {**st, USED_KEY: used}
+                            self.store.set_position_state(pos.position_address, st)
                         elif re_res.get("ok") is False:
                             ok, error = False, re_res.get("error") or "rebalance failed"
                     else:
@@ -623,6 +632,7 @@ class Monitor:
                             "reason": reason,
                             "reopened_positions": (re_res or {}).get("positions") if reason == "REBALANCE" else None,
                             "reopened": bool(re_res.get("positions")) if reason == "REBALANCE" else False,
+                            "skipped_rebalance": bool((re_res or {}).get("skipped")) if reason == "REBALANCE" else False,
                         },
                     )
 

@@ -735,12 +735,23 @@ class ZapOutExecutor:
         else:
             # never treat a USD figure as SOL (would over-encumber the wallet)
             amount_sol = pos.liquidity_usd / 150.0 if pos.liquidity_usd > 0 else 0.0
+        if not self.settings.rebalance_reopen:
+            # SAFETY NET: a rebalance is close-AND-reopen. If reopening is
+            # disabled, closing first would strand the capital in SOL with no
+            # position (and the monitor would nag forever). Refuse to close so
+            # the position keeps its liquidity; the caller reports it clearly.
+            logger.info(
+                "rebalance skipped: REBALANCE_REOPEN is disabled; keeping position %s",
+                pos.position_address,
+            )
+            return {
+                "ok": False,
+                "error": "reopen disabled; rebalance skipped — position kept",
+                "skipped": True,
+            }
         plan = await self.zap_out(pos)
         if not plan.ok:
             raise ZapOutError(f"close failed: {plan.error}")
-        if not self.settings.rebalance_reopen:
-            logger.info("rebalance closed position to SOL (reopen disabled)")
-            return {"ok": False, "error": "reopen disabled"}
         import asyncio
 
         # Dead-coin guard: after closing to SOL, do NOT re-enter the same pool if
@@ -1054,7 +1065,40 @@ class ZapOutExecutor:
             ),
             build_close_position2(position=position, sender=owner, rent_receiver=owner),
         ]
-        await self._send_ix(client, keypair, owner, final_ixs, label="claim/close")
+        try:
+            await self._send_ix(client, keypair, owner, final_ixs, label="claim/close")
+        except ZapOutError as exc:
+            if "3007" in str(exc) or "ZeroLiquidity" in str(exc):
+                # SAFETY NET: claim_fee reverts ZeroLiquidity when the position
+                # is already drained (e.g. remove landed in a prior attempt but
+                # the confirmation poll timed out). The liquidity is already out;
+                # treat this as recoverable, not a failed zap-out. Close the
+                # empty shell alone to recover rent, then continue to swap.
+                if await self._position_shares_empty(client, position):
+                    logger.info(
+                        "claim/close ZeroLiquidity but position drained; closing alone to recover rent (%s)",
+                        exc,
+                    )
+                    try:
+                        await self._send_ix(
+                            client,
+                            keypair,
+                            owner,
+                            [
+                                build_close_position2(
+                                    position=position,
+                                    sender=owner,
+                                    rent_receiver=owner,
+                                )
+                            ],
+                            label="close_position",
+                        )
+                    except Exception as close_exc:  # noqa: BLE001
+                        logger.warning("close_position alone failed: %s", close_exc)
+                else:
+                    raise
+            else:
+                raise
 
         await self._emit_progress(on_progress, 76, "Swapping to SOL…")
 

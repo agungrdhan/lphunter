@@ -561,11 +561,19 @@ class BotApp:
                                 chat_id, card, parse_mode="HTML"
                             )
                 else:
-                    text = (
-                        html_bold("❌ Auto zap-out FAILED")
-                        + f"\n{pair}: {html_esc(payload.get('error') or 'unknown error')}."
-                        + "\nRe-arm or run /zapout manually."
-                    )
+                    if payload.get("skipped_rebalance"):
+                        text = (
+                            html_bold("⚠️ Auto rebalance skipped")
+                            + f"\n{pair}: {html_esc(payload.get('error') or 'unknown reason')}."
+                            + "\nNothing was closed — position & capital kept as-is."
+                            + "\nTo enable auto-rebalance set REBALANCE_REOPEN=true in .env."
+                        )
+                    else:
+                        text = (
+                            html_bold("❌ Auto zap-out FAILED")
+                            + f"\n{pair}: {html_esc(payload.get('error') or 'unknown error')}."
+                            + "\nRe-arm or run /zapout manually."
+                        )
                     await app.bot.send_message(chat_id, text, parse_mode="HTML")
             elif event == "volume_alert":
                 from .discovery import format_volume_alert

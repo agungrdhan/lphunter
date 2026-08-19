@@ -12,6 +12,7 @@ from pathlib import Path
 from solders.keypair import Keypair
 
 from meteorabot.config import Settings
+from meteorabot.dlmm_ix import TOKEN_PROGRAM_ID
 from meteorabot.store import Store
 from meteorabot.zapper import ZapOutExecutor, ZapOutError
 
@@ -208,6 +209,184 @@ async def test_post_confirm_failure_still_success(tmp_path, monkeypatch):
     assert funded_calls["n"] >= 1, "expected the on-chain funded check to run"
     assert res.get("ok") is True, f"expected success despite poll timeout: {res}"
     assert res.get("positions")
+
+
+async def test_rebalance_reopen_disabled_skips_close(tmp_path, monkeypatch):
+    """When REBALANCE_REOPEN is disabled, rebalance must NOT close the position
+    (closing first would strand the capital in SOL with no reopen path)."""
+    import asyncio
+    from meteorabot.models import Position, UnrealizedPnl
+
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path, rebalance_reopen=False)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    ex._op_lock = asyncio.Lock()
+
+    async def _pool_meta(self, pool_address):
+        return {
+            "token_x": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "price": "1.0"},
+            "token_y": {"address": "So11111111111111111111111111111111111111112", "price": "100.0"},
+        }
+
+    monkeypatch.setattr(ZapOutExecutor, "_pool_meta", _pool_meta)
+    closed = {"n": 0}
+
+    async def _zap_out(self, pos, on_progress=None):
+        closed["n"] += 1
+        return type("P", (), {"ok": True, "error": None})()
+
+    monkeypatch.setattr(ZapOutExecutor, "zap_out", _zap_out)
+
+    pos = Position(
+        position_address="p1",
+        pool_address="pool",
+        token_x="TOAD",
+        token_y="SOL",
+        unrealized=UnrealizedPnl(balances=100.0),
+    )
+    res = await ex.rebalance(pos)
+    assert res.get("ok") is False
+    assert res.get("skipped") is True
+    assert "reopen disabled" in (res.get("error") or "")
+    assert closed["n"] == 0, "must NOT close the position when reopen is disabled"
+
+
+async def test_rebalance_reopen_enabled_proceeds(tmp_path, monkeypatch):
+    """With REBALANCE_REOPEN enabled, rebalance proceeds to close + reopen."""
+    import asyncio
+    from meteorabot.models import Position, UnrealizedPnl
+
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path, rebalance_reopen=True)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    ex._op_lock = asyncio.Lock()
+
+    async def _pool_meta(self, pool_address):
+        return {
+            "token_x": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "price": "1.0"},
+            "token_y": {"address": "So11111111111111111111111111111111111111112", "price": "100.0"},
+        }
+
+    monkeypatch.setattr(ZapOutExecutor, "_pool_meta", _pool_meta)
+
+    async def _zap_out(self, pos, on_progress=None):
+        return type("P", (), {"ok": True, "error": None})()
+
+    monkeypatch.setattr(ZapOutExecutor, "zap_out", _zap_out)
+
+    async def _pool_volatility_pct(self, pool_address):
+        return 5.0
+
+    async def _existing_pool_position(self, pool_address):
+        return "EXISTINGPOSITION000000000000000000000000000000000000000"
+
+    monkeypatch.setattr(ZapOutExecutor, "_pool_volatility_pct", _pool_volatility_pct)
+    monkeypatch.setattr(ZapOutExecutor, "_existing_pool_position", _existing_pool_position)
+
+    pos = Position(
+        position_address="p1",
+        pool_address="pool",
+        token_x="TOAD",
+        token_y="SOL",
+        unrealized=UnrealizedPnl(balances=100.0),
+    )
+    res = await ex.rebalance(pos)
+    assert res.get("ok") is True
+    assert res.get("position") == "EXISTINGPOSITION000000000000000000000000000000000000000"
+
+
+async def test_claim_close_zeroliquidity_recovers(tmp_path, monkeypatch):
+    """claim/close reverting ZeroLiquidity (3007) on an already-drained position
+    must NOT fail the zap-out: the shell is closed alone and the exit succeeds."""
+    import asyncio
+    from solders.pubkey import Pubkey as _PK
+    from meteorabot.models import Position, UnrealizedPnl
+
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path, rebalance_reopen=False, auto_zap_dry_run=False)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    ex._op_lock = asyncio.Lock()
+
+    async def _pool_meta(self, pool_address):
+        return {
+            "token_x": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "decimals": 6},
+            "token_y": {"address": "So11111111111111111111111111111111111111112", "decimals": 9},
+        }
+
+    async def _account_exists(self, client, address):
+        return True
+
+    async def _send_ata(self, client, keypair, owner, mint, program):
+        return None
+
+    async def _unwrap_sol(self, client, keypair, owner):
+        return None
+
+    async def _wait_confirmation(self, client, sig):
+        return None
+
+    async def _account_balance(self, client, address):
+        return 0
+
+    async def _token_program(self, client, mint):
+        return TOKEN_PROGRAM_ID
+
+    async def _bitmap_addr(self, client, lb_pair):
+        return _PK.default()
+
+    async def _position_shares_empty(self, client, position):
+        return True
+
+    async def _zap_facts(self, pos, owner):
+        return {"pnl_pct": 0.0, "token_swapped": True, "token_left": 0.0, "sol_balance": 0.1}
+
+    labels = []
+
+    async def _send_ix(self, client, keypair, owner, ixs, label=""):
+        labels.append(label)
+        if label == "claim/close":
+            raise ZapOutError(
+                "claim/close failed: TransactionErrorInstructionError((1, Tagged(InstructionErrorCustom(3007))))"
+            )
+
+    base = {
+        "_pool_meta": _pool_meta,
+        "_account_exists": _account_exists,
+        "_send_ata": _send_ata,
+        "_unwrap_sol": _unwrap_sol,
+        "_wait_confirmation": _wait_confirmation,
+        "_account_balance": _account_balance,
+        "_token_program": _token_program,
+        "_bitmap_addr": _bitmap_addr,
+        "_position_shares_empty": _position_shares_empty,
+        "_zap_facts": _zap_facts,
+        "_send_ix": _send_ix,
+    }
+    for name, fn in base.items():
+        monkeypatch.setattr(ZapOutExecutor, name, fn)
+
+    pos = Position(
+        position_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        token_x="USDC",
+        token_y="SOL",
+        lower_bin_id=0,
+        upper_bin_id=10,
+        unrealized=UnrealizedPnl(balances=100.0),
+    )
+    plan = await ex.zap_out(pos)
+    assert plan.ok, f"zap-out must succeed on drained position: {plan.error}"
+    assert "claim/close" in labels
+    assert "close_position" in labels, "expected the empty shell to be closed alone to recover rent"
 
 
 async def test_open_guard_reuses_existing_position(tmp_path, monkeypatch):
