@@ -432,11 +432,6 @@ async def test_open_zeroliquidity_widens_range_then_succeeds(tmp_path, monkeypat
 
     monkeypatch.setattr(ZapOutExecutor, "_pool_active_bin", _pool_active_bin)
 
-    async def _clamp_noop(self, client, lb_pair, lower, upper):
-        return lower, upper
-
-    monkeypatch.setattr(ZapOutExecutor, "_clamp_range_to_existing", _clamp_noop)
-
     from meteorabot import dlmm_ix as _ix
 
     mins = []
@@ -513,3 +508,47 @@ async def test_open_bin_slippage_retried(tmp_path, monkeypatch):
     )
     assert attempts["n"] >= 2, "expected a retry on ExceededBinSlippage"
     assert res.get("ok") is True, f"expected success after slippage retry: {res}"
+
+
+async def test_open_unconfirmed_is_retried_not_fatal(tmp_path, monkeypatch):
+    """A tx that is released but never confirms (finality ambiguity) must be
+    retried with a refreshed/widened range rather than reported as a hard failure
+    — as long as nothing confirmed on-chain (no duplicate risk)."""
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    attempts = {"n": 0}
+
+    async def _pool_active_bin(self, client, lb_pair):
+        attempts["n"] += 1
+        return 0
+
+    _bind_methods(ex, monkeypatch, _pool_active_bin=_pool_active_bin)
+
+    async def _position_is_funded(self, addr):
+        # nothing actually landed on-chain -> the retry is safe (no duplicate)
+        return False
+
+    monkeypatch.setattr(ZapOutExecutor, "_position_is_funded", _position_is_funded)
+
+    waits = {"n": 0}
+
+    async def _wait_confirmation(self, client, sig):
+        waits["n"] += 1
+        # call 1 = WSOL wrap (must pass); call 2 = 1st open chunk never confirms
+        if waits["n"] == 2:
+            raise ZapOutError("transaction did not confirm in time")
+
+    monkeypatch.setattr(ZapOutExecutor, "_wait_confirmation", _wait_confirmation)
+
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        amount_sol=0.1, strategy="bidask", bins=70,
+    )
+    assert attempts["n"] >= 2, "expected a retry after an unconfirmed deposit"
+    assert waits["n"] >= 2, "expected a second deposit attempt"
+    assert res.get("ok") is True, f"expected success after retry: {res}"
+    assert res.get("positions"), "expected a confirmed position"

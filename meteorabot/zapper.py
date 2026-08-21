@@ -19,7 +19,6 @@ from .config import Settings
 from .dlmm_ix import (
     BPS_POSITION_TO_REMOVE,
     DLMM_PROGRAM_ID,
-    MAX_BIN_PER_ARRAY,
     TOKEN_2022_PROGRAM_ID,
     TOKEN_PROGRAM_ID,
     associated_token_address,
@@ -56,16 +55,18 @@ def _compute_limit_ix(units: int = 1_400_000):
     )
 
 
-def _is_activebin_revert(exc: Exception) -> bool:
-    """True if a deposit reverted because the active bin moved (retryable).
+def _is_retryable_open(exc: Exception) -> bool:
+    """True if an open should be retried with a refreshed/widened range.
 
-    Covers the one-side strategy's ZeroLiquidity (3007/6007) and
-    ExceededBinSlippage (3004/6004) reverts that happen when the active bin
-    shifts between our fetch and the sim/send.
+    Covers the one-side strategy's active-bin-moved reverts (ZeroLiquidity
+    3007/6007, ExceededBinSlippage 3004/6004) and the finality-ambiguous
+    "transaction did not confirm in time" case. The caller only retries when
+    nothing confirmed on-chain, so a retry can't duplicate a landed position.
     """
     s = str(exc)
     return any(
-        tok in s for tok in ("3007", "ZeroLiquidity", "3004", "6004", "6007")
+        tok in s
+        for tok in ("3007", "6007", "ZeroLiquidity", "3004", "6004", "did not confirm in time")
     )
 
 
@@ -483,22 +484,31 @@ class ZapOutExecutor:
         # a plain failure — any later chunk error only logs and we return success
         # with the confirmed positions. This guarantees we can't leave a "confirmed
         # but reported failed" position that a caller would duplicate.
+        # Robustness model for one open:
+        #  - 3007/6007 ZeroLiquidity: the bid-side range stopped spanning the
+        #    active bin (active dropped below min_bin_id). Widen the range
+        #    downward (bounded) and re-fetch the active bin each retry.
+        #  - 3004/6004 ExceededBinSlippage: active moved beyond the window; also
+        #    retryable.
+        #  - "did not confirm in time": the tx was released but finality is
+        #    ambiguous (stale blockhash / slow RPC). This is retryable ONLY if no
+        #    chunk confirmed on-chain — the on-chain funding check below prevents
+        #    double-opening a landed-but-unpolled position.
+        # SAFETY NET: once any chunk CONFIRMS on-chain, we keep it and stop — never
+        # retry or report a plain failure (prevents duplicate positions).
         max_open_retries = 8
-        widen_step = 40
+        widen_step = 20
+        max_span = 200
         max_bin_slippage = 500
         last_open_err: Exception | None = None
         positions: list[str] = []
         for attempt in range(max_open_retries):
             opened_here: list[str] = []
-            retry_bins = bins + attempt * widen_step
+            retry_bins = min(bins + attempt * widen_step, max_span)
             try:
                 active_id = await self._pool_active_bin(client, lb_pair)
                 upper = active_id
                 lower = active_id - (retry_bins - 1)
-                clamped = await self._clamp_range_to_existing(client, lb_pair, lower, upper)
-                if clamped is None:
-                    raise ZapOutError("pool has no initialized bin arrays to deposit into")
-                lower, upper = clamped
                 total_bin_ids = list(range(lower, upper + 1))
                 chunks = [
                     total_bin_ids[i : i + 70]
@@ -553,6 +563,7 @@ class ZapOutExecutor:
                         strategy_type=strategy_type,
                     )
                     ix_list = [_compute_limit_ix(), init_ix, add_ix]
+                    # Simulate with a valid blockhash.
                     bh = (await client.get_latest_blockhash("confirmed")).value.blockhash
                     tx = Transaction.new_with_payer(ix_list, owner)
                     tx.sign([keypair, new_pos], bh)
@@ -561,10 +572,15 @@ class ZapOutExecutor:
                         raise ZapOutError(
                             f"open simulation failed (position {ci + 1}/{n_chunks}): {sim.value.err}"
                         )
+                    # Re-sign with a FRESH blockhash immediately before sending so
+                    # the released tx can't be silently dropped on an expired block.
+                    bh2 = (await client.get_latest_blockhash("final")).value.blockhash
+                    tx2 = Transaction.new_with_payer(ix_list, owner)
+                    tx2.sign([keypair, new_pos], bh2)
                     try:
                         sig = (
                             await client.send_raw_transaction(
-                                bytes(tx), opts=TxOpts(skip_preflight=True)
+                                bytes(tx2), opts=TxOpts(skip_preflight=True)
                             )
                         ).value
                         await self._wait_confirmation(client, sig)
@@ -594,11 +610,11 @@ class ZapOutExecutor:
                     positions = opened_here
                     break
                 last_open_err = exc
-                if not _is_activebin_revert(exc):
+                if not _is_retryable_open(exc):
                     raise
                 logger.warning(
-                    "open deposit active-bin revert (attempt %d/%d); widening range to %d bins",
-                    attempt + 1, max_open_retries, retry_bins,
+                    "open deposit transient (attempt %d/%d); retrying with %d-bin span: %s",
+                    attempt + 1, max_open_retries, retry_bins, exc,
                 )
                 if attempt < max_open_retries - 1:
                     await asyncio.sleep(1 + attempt)
@@ -1501,30 +1517,6 @@ class ZapOutExecutor:
         if len(d) < 84:
             raise ZapOutError(f"pool account too small ({len(d)} bytes)")
         return int.from_bytes(d[76:80], "little", signed=True)
-
-    async def _clamp_range_to_existing(
-        self, client, lb_pair: Pubkey, lower: int, upper: int
-    ) -> tuple[int, int] | None:
-        """Trim [lower, upper] so both boundary bin arrays exist on-chain.
-
-        The one-side strategy is deposited into bins whose bin arrays must exist
-        as accounts. When we widen the range (to ride out a fast-moving active
-        bin) we must not target bin arrays the pool never initialized, otherwise
-        the deposit fails with a bin-array-not-found error. This clamps the range
-        to the pool's actually-initialized arrays (which always bracket the active
-        bin). Returns None if no valid range can be found.
-        """
-        low_idx = bin_id_to_bin_array_index(lower)
-        while not await self._account_exists(client, bin_array_pda(lb_pair, low_idx)):
-            low_idx += 1
-            if low_idx > bin_id_to_bin_array_index(upper):
-                return None
-        up_idx = bin_id_to_bin_array_index(upper)
-        while not await self._account_exists(client, bin_array_pda(lb_pair, up_idx)):
-            up_idx -= 1
-            if up_idx < low_idx:
-                return None
-        return low_idx * MAX_BIN_PER_ARRAY, up_idx * MAX_BIN_PER_ARRAY + (MAX_BIN_PER_ARRAY - 1)
 
     async def _bitmap_addr(self, client, lb_pair: Pubkey) -> Pubkey:
         pda = bin_array_bitmap_extension_pda(lb_pair)
