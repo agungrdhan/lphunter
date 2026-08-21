@@ -149,6 +149,9 @@ class Settings:
     rebalance_up_pct: float = field(
         default_factory=lambda: float(os.getenv("REBALANCE_UP_PCT", "10"))
     )
+    rebalance_cooldown_min: int = field(
+        default_factory=lambda: int(os.getenv("REBALANCE_COOLDOWN_MIN", "60"))
+    )
     rebalance_reopen: bool = field(
         default_factory=lambda: os.getenv("REBALANCE_REOPEN", "false").lower()
         == "true"

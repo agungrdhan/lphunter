@@ -41,6 +41,7 @@ from .formatting import (
 from .monitor import (
     Monitor,
     REBALANCE_KEY,
+    REBAL_FIRED_AT_KEY,
     REF_KEY,
     SL_EDGE_KEY,
     TP_KEY,
@@ -1061,7 +1062,12 @@ class BotApp:
         cur = bool(st.get(REBALANCE_KEY))
         used = st.get(USED_KEY) or {}
         used.pop("rebal", None)
-        st = {**st, REBALANCE_KEY: not cur, USED_KEY: used}
+        next_state = not cur
+        new_st = {**st, REBALANCE_KEY: next_state, USED_KEY: used}
+        if next_state:
+            # Re-enabling should arm rebalance immediately (clear any cooldown).
+            new_st.pop(REBAL_FIRED_AT_KEY, None)
+        st = new_st
         self.store.set_position_state(addr, st)
         positions = await self._find_positions()
         pos = next((p for p in positions if p.position_address == addr), None)

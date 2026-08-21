@@ -10,6 +10,7 @@ from meteorabot.monitor import (
     USED_KEY,
     ARMED_AT_KEY,
     OOR_SINCE_KEY,
+    REBAL_FIRED_AT_KEY,
 )
 from meteorabot.store import Store
 
@@ -498,7 +499,8 @@ async def test_engine_toggle_off_gates_scan(tmp_path):
 
 async def test_rebalance_reopen_consumes_rebal_flag(tmp_path):
     """After a rebalance re-opens, the new position must have used.rebal=True so
-    it cannot immediately re-trigger rebalance (prevents close/reopen loops)."""
+    it cannot immediately re-trigger rebalance (prevents close/reopen loops), and
+    a rebal_fired_at cooldown timestamp must be recorded so it CAN re-arm later."""
     import time as _t
 
     store = Store(tmp_path / "state.json")
@@ -512,6 +514,51 @@ async def test_rebalance_reopen_consumes_rebal_flag(tmp_path):
     )
     st = store.positions_state().get("newp") or {}
     assert st.get("used", {}).get("rebal") is True
+    assert st.get("rebal_fired_at"), "expected a cooldown timestamp on the re-opened position"
+
+
+async def test_rebalance_arms_again_after_cooldown(tmp_path):
+    """A rebalanced position must fire AGAIN once the cooldown expires and the
+    price is still above range — the regression that made rebalance one-shot."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    # position was rebalanced 2 hours ago (cooldown default 60 min already expired)
+    store.set_position_state(
+        "p1",
+        {REBALANCE_KEY: True, REBAL_FIRED_AT_KEY: _t.time() - 120 * 60},
+    )
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    api = FakeAPI([make_position(active_px=0.00037)])  # max=0.0003, *1.1=0.00033
+    monitor = Monitor(api, store, make_settings(tmp_path), notify)
+    await monitor.scan_once()
+    hits = [p for e, p in events if e == "zap"]
+    assert hits and hits[0]["reason"] == "REBALANCE"
+
+
+async def test_rebalance_suppressed_within_cooldown(tmp_path):
+    """A recent rebalance (within cooldown) must NOT re-fire, even if price is
+    still above range."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    store.set_position_state(
+        "p1",
+        {REBALANCE_KEY: True, REBAL_FIRED_AT_KEY: _t.time() - 10 * 60},  # 10 min ago
+    )
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    api = FakeAPI([make_position(active_px=0.00037)])  # max=0.0003, *1.1=0.00033
+    monitor = Monitor(api, store, make_settings(tmp_path), notify)
+    await monitor.scan_once()
+    assert not [p for e, p in events if e == "zap"]
 
 
 class FakeSkippedExecutor:

@@ -24,6 +24,7 @@ USED_KEY = "used"
 PENDING_KEY = "pending_reopens"
 ARMED_AT_KEY = "armed_at"
 OOR_SINCE_KEY = "oor_since"
+REBAL_FIRED_AT_KEY = "rebal_fired_at"
 SETTLE_SEC = 90  # wait for the data API PnL/PnL-to-settle before trusting TP/SL/Rebalance
 
 
@@ -99,6 +100,23 @@ class Monitor:
             return auto["strategy"]
         return default
 
+    def _rebalance_ready(self, st: dict) -> bool:
+        """Whether a rebalance may fire again.
+
+        Rebalance is intentionally repeatable: if the price moves above range
+        again (e.g. a fresh jump), we want to re-centre the position. We suppress
+        only a *repeat* within the cooldown window so a single out-of-range event
+        can't loop; after the cooldown expires the trigger arms again.
+        """
+        fired_at = st.get(REBAL_FIRED_AT_KEY)
+        if not fired_at:
+            return True
+        try:
+            fired_at = float(fired_at)
+        except (TypeError, ValueError):
+            return True
+        return (time.time() - fired_at) >= self.settings.rebalance_cooldown_min * 60
+
     def _copy_protections_to(self, old_pos, old_st: dict, new_addrs: list[str], used_extra: dict | None = None) -> None:
         """Carry over TP/SL/Price-SL/Rebalance/strategy/bins to a rebalanced position (armed fresh).
 
@@ -116,6 +134,9 @@ class Monitor:
             new_st[REBALANCE_KEY] = True
         new_st[USED_KEY] = dict(used_extra or {})
         new_st[ARMED_AT_KEY] = time.time()
+        # Start the rebalance cooldown on the freshly-opened position so it can't
+        # re-trigger in a loop, but WILL re-arm once the cooldown expires.
+        new_st[REBAL_FIRED_AT_KEY] = time.time()
         for addr in new_addrs:
             self.store.set_position_state(addr, new_st)
 
@@ -330,7 +351,7 @@ class Monitor:
                     edge = float(st[SL_EDGE_KEY])
                     if p.min_price > 0 and live < p.min_price * (1 - edge / 100.0):
                         hit = True
-                elif st.get(REBALANCE_KEY) and not used.get("rebal"):
+                elif st.get(REBALANCE_KEY) and self._rebalance_ready(st):
                     if p.max_price > 0 and live > p.max_price * (
                         1 + self.settings.rebalance_up_pct / 100.0
                     ):
@@ -501,7 +522,7 @@ class Monitor:
                 and pos.pool_active_price < pos.min_price * (1 - sl_edge / 100.0)
             ):
                 reason, used_key, triggered = "SL_PRICE", "slp", True
-        if not triggered and rebal and not used.get("rebal") and pos.max_price > 0:
+        if not triggered and rebal and self._rebalance_ready(st) and pos.max_price > 0:
             if (
                 pos.pool_active_price is not None
                 and pos.pool_active_price > pos.max_price * (1 + self.settings.rebalance_up_pct / 100.0)
@@ -564,12 +585,16 @@ class Monitor:
                             self._label_ai_outcome(pos, reason)
                         elif re_res.get("skipped"):
                             # Config safety net: reopen is disabled so nothing was
-                            # closed and the position keeps its capital. Consume the
-                            # trigger so we don't re-fire the same rebalance every
-                            # scan, but do NOT record a close (no close happened).
+                            # closed and the position keeps its capital. Start the
+                            # cooldown so we don't re-fire the same rebalance every
+                            # scan, but DO allow it to re-arm after the cooldown.
                             ok, error = False, re_res.get("error") or "rebalance skipped"
                             used = {**used, used_key: True}
-                            st = {**st, USED_KEY: used}
+                            st = {
+                                **st,
+                                USED_KEY: used,
+                                REBAL_FIRED_AT_KEY: time.time(),
+                            }
                             self.store.set_position_state(pos.position_address, st)
                         elif re_res.get("ok") is False:
                             ok, error = False, re_res.get("error") or "rebalance failed"

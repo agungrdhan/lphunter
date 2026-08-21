@@ -106,3 +106,10 @@ validate at startup.
   unfillable. Active-bin refresh + fixed retry count was insufficient. Guard-rail: refresh
   active bin AND widen the range downward on each retry (clamped to initialized bin arrays),
   raise `max_active_bin_slippage`, and treat both 3007/6007 and 3004/6004 as retryable.
+- Open `transaction did not confirm in time` after widening: a tx signed with a stale
+  blockhash (fetched before a slow simulate) gets silently dropped before send. Guard-rail:
+  re-sign with a fresh blockhash immediately before `send_raw_transaction`.
+- Auto-rebalance fires once then never again: `used.rebal=True` was set permanently on the
+  position, so a later price jump above range never re-triggered. Guard-rail: rebalance is
+  repeatable — record `rebal_fired_at` and only suppress re-firing within a
+  `REBALANCE_COOLDOWN_MIN` window; clear it when the user toggles rebalance back on.
