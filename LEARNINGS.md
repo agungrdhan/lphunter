@@ -117,3 +117,8 @@ validate at startup.
   recomputed SOL amount. Guard-rail: `rebalance(amount_sol=...)` accepts the stored original
   amount; open + autofarm persist `last_amount_sol`; `_copy_protections_to` carries strategy,
   bins, capital, TP/SL/Price-SL and Rebalance so the reopened position is a faithful clone.
+- Manual zap-out followed by an automatic rebalance: after a user closed a position, the
+  position's armed state (rebalance=True) was still live, so the next scan saw the (not-yet-
+  dropped) position out of range and fired REBALANCE on an already-closed position. Guard-rail:
+  a manual zap-out marks the position `user_closed`; the monitor then skips rebalance/TP/SL and
+  auto-arming for it.

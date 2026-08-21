@@ -25,6 +25,7 @@ PENDING_KEY = "pending_reopens"
 ARMED_AT_KEY = "armed_at"
 OOR_SINCE_KEY = "oor_since"
 REBAL_FIRED_AT_KEY = "rebal_fired_at"
+USER_CLOSED_KEY = "user_closed"
 SETTLE_SEC = 90  # wait for the data API PnL/PnL-to-settle before trusting TP/SL/Rebalance
 
 
@@ -156,6 +157,9 @@ class Monitor:
             return
         for pos in positions:
             st = states.get(pos.position_address) or {}
+            if st.get(USER_CLOSED_KEY):
+                # User closed this manually — do not re-arm it.
+                continue
             has_protection = (
                 st.get(TP_KEY) is not None
                 or st.get(SL_KEY) is not None
@@ -454,6 +458,11 @@ class Monitor:
         tp = float(tp) if tp is not None else None
         sl = float(sl) if sl is not None else None
         sl_edge = float(sl_edge) if sl_edge is not None else None
+        if st.get(USER_CLOSED_KEY):
+            # The user intentionally closed this position (manual zap-out). Do NOT
+            # re-trigger rebalance/TP/SL or auto-arm it — leave the closed capital
+            # alone instead of firing a rebalance on an already-closed position.
+            return
         if tp is None and sl is None and sl_edge is None and not rebal:
             return
 

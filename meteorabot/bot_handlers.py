@@ -46,6 +46,7 @@ from .monitor import (
     SL_EDGE_KEY,
     TP_KEY,
     SL_KEY,
+    USER_CLOSED_KEY,
     USED_KEY,
 )
 from .store import Store
@@ -1062,6 +1063,20 @@ class BotApp:
         positions, _, _ = await self.api.all_open_positions(self.settings.wallet_address)
         return positions
 
+    def _mark_user_closed(self, position_address: str) -> None:
+        """Mark a position as manually closed by the user.
+
+        This tells the monitor to stop auto-rebalancing / TP / SL / auto-arming it,
+        so a manual zap-out isn't immediately followed by a rebalance attempt on an
+        already-closed position.
+        """
+        try:
+            st = dict(self.store.positions_state().get(position_address) or {})
+            st[USER_CLOSED_KEY] = True
+            self.store.set_position_state(position_address, st)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("mark_user_closed failed for %s: %s", position_address, exc)
+
     def _controls_text(self, pos, st: dict) -> str:
         tp, sl = st.get(TP_KEY), st.get(SL_KEY)
         sl_edge = st.get(SL_EDGE_KEY)
@@ -1840,6 +1855,11 @@ class BotApp:
         for p in picks:
             plan = await self.executor.zap_out(p)
             status = "OK ✅" if plan.ok else f"FAILED ❌ {plan.error}"
+            if plan.ok:
+                from .pnl import record_close
+
+                record_close(self.store, p)
+                self._mark_user_closed(p.position_address)
             await update.message.reply_text(f"{token_name(p.token_x)}/{token_name(p.token_y)}: {status}")
 
     async def _open_label(self, pool_address: str) -> str:
@@ -2259,6 +2279,7 @@ class BotApp:
                 from .pnl import record_close
 
                 record_close(self.store, pos)
+                self._mark_user_closed(pos.position_address)
                 text = (
                     f"⚡ Executing zap-out…\n{progress_bar(100)}\n\n"
                     + self._zap_report_html(plan.facts)

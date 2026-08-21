@@ -11,6 +11,7 @@ from meteorabot.monitor import (
     ARMED_AT_KEY,
     OOR_SINCE_KEY,
     REBAL_FIRED_AT_KEY,
+    USER_CLOSED_KEY,
 )
 from meteorabot.store import Store
 
@@ -171,6 +172,25 @@ async def test_rebalance_not_fired_within_window(tmp_path):
         events.append((event, payload))
 
     api = FakeAPI([make_position(active_px=0.00031)])  # below +10% of 0.0003
+    monitor = Monitor(api, store, make_settings(tmp_path), notify)
+    await monitor.scan_once()
+    assert not [p for e, p in events if e == "zap"]
+
+
+async def test_rebalance_not_fired_after_user_close(tmp_path):
+    """A manually-closed position (user_closed) must NOT re-trigger rebalance even
+    if the price is still above range — this is the regression where a manual
+    zap-out was followed by an immediate rebalance attempt on a closed position."""
+    store = Store(tmp_path / "state.json")
+    store.set_position_state(
+        "p1", {REBALANCE_KEY: True, USER_CLOSED_KEY: True}
+    )
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    api = FakeAPI([make_position(active_px=0.00037)])  # max=0.0003, *1.1=0.00033
     monitor = Monitor(api, store, make_settings(tmp_path), notify)
     await monitor.scan_once()
     assert not [p for e, p in events if e == "zap"]
