@@ -101,3 +101,8 @@ validate at startup.
 - RISK below TVL opened: TVL filter not applied to all source paths.
 - Rebalance to spot instead of bidask: strategy defaulted to `spot` when state missing.
 - Ghost DEPLOY_MISSING spam: lenient verification + reconciler re-flagging stale records.
+- Open `InstructionErrorCustom(3007)` (ZeroLiquidity) on BOB-SOL: one-side deposit range is
+  pinned at the active bin, so a fast price drop between fetch and sim/send leaves it
+  unfillable. Active-bin refresh + fixed retry count was insufficient. Guard-rail: refresh
+  active bin AND widen the range downward on each retry (clamped to initialized bin arrays),
+  raise `max_active_bin_slippage`, and treat both 3007/6007 and 3004/6004 as retryable.

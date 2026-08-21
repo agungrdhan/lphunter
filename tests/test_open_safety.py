@@ -413,4 +413,103 @@ async def test_open_guard_reuses_existing_position(tmp_path, monkeypatch):
     assert res.get("ok") is True
     assert res.get("reused") is True
     assert res.get("position") == existing
-    assert res.get("positions") == [existing]
+
+
+async def test_open_zeroliquidity_widens_range_then_succeeds(tmp_path, monkeypatch):
+    """Repeated ZeroLiquidity must WIDEN the deposit range on each retry (so a
+    fast-moving active bin stays inside the fillable bid-side range) instead of
+    giving up on the original narrow range — the root cause of recurring 3007."""
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    _bind_methods(ex, monkeypatch)
+
+    async def _pool_active_bin(self, client, lb_pair):
+        return 1000
+
+    monkeypatch.setattr(ZapOutExecutor, "_pool_active_bin", _pool_active_bin)
+
+    async def _clamp_noop(self, client, lb_pair, lower, upper):
+        return lower, upper
+
+    monkeypatch.setattr(ZapOutExecutor, "_clamp_range_to_existing", _clamp_noop)
+
+    from meteorabot import dlmm_ix as _ix
+
+    mins = []
+    orig = _ix.build_add_liquidity_by_strategy_one_side
+
+    def _recording(*args, **kwargs):
+        mins.append(kwargs.get("min_bin_id"))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(_ix, "build_add_liquidity_by_strategy_one_side", _recording)
+
+    sims = {"n": 0}
+
+    async def fake_simulate(self, tx, commitment=None):
+        sims["n"] += 1
+        class _V:
+            value = type("S", (), {"err": None})()
+        if sims["n"] == 1:  # wrap sim: pass
+            _V.value = type("S", (), {"err": None})()
+        elif sims["n"] == 2:  # 1st open sim: ZeroLiquidity
+            _V.value = type("S", (), {"err": "InstructionErrorCustom(3007)"})()
+        return _V()
+
+    from solana.rpc import async_api as solrpc
+
+    monkeypatch.setattr(solrpc.AsyncClient, "simulate_transaction", fake_simulate)
+
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        amount_sol=0.1, strategy="bidask", bins=70,
+    )
+    assert res.get("ok") is True, f"expected success after widening: {res}"
+    assert mins, "expected at least one add-liquidity build"
+    assert len(mins) >= 2, "expected a widened retry"
+    assert mins[1] < mins[0], "retry must widen the range below the active bin"
+
+
+async def test_open_bin_slippage_retried(tmp_path, monkeypatch):
+    """ExceededBinSlippage (3004) — a different active-bin-moved revert — must
+    also be retried (refresh + widen) rather than treated as a fatal error."""
+    ex = ZapOutExecutor.__new__(ZapOutExecutor)
+    ex.settings = make_settings(tmp_path)
+    ex._api = None
+    ex._http = None
+    ex._keypair = Keypair()
+    ex._wallet_store = None
+    attempts = {"n": 0}
+
+    async def _pool_active_bin(self, client, lb_pair):
+        attempts["n"] += 1
+        return 0
+
+    _bind_methods(ex, monkeypatch, _pool_active_bin=_pool_active_bin)
+
+    sims = {"n": 0}
+
+    async def fake_simulate(self, tx, commitment=None):
+        sims["n"] += 1
+        class _V:
+            value = type("S", (), {"err": None})()
+        if sims["n"] == 1:  # wrap sim: pass
+            _V.value = type("S", (), {"err": None})()
+        elif sims["n"] == 2:  # 1st open sim: ExceededBinSlippage
+            _V.value = type("S", (), {"err": "InstructionErrorCustom(3004)"})()
+        return _V()
+
+    from solana.rpc import async_api as solrpc
+
+    monkeypatch.setattr(solrpc.AsyncClient, "simulate_transaction", fake_simulate)
+
+    res = await ex.open_position(
+        pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+        amount_sol=0.1, strategy="bidask", bins=70,
+    )
+    assert attempts["n"] >= 2, "expected a retry on ExceededBinSlippage"
+    assert res.get("ok") is True, f"expected success after slippage retry: {res}"

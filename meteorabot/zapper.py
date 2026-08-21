@@ -19,6 +19,7 @@ from .config import Settings
 from .dlmm_ix import (
     BPS_POSITION_TO_REMOVE,
     DLMM_PROGRAM_ID,
+    MAX_BIN_PER_ARRAY,
     TOKEN_2022_PROGRAM_ID,
     TOKEN_PROGRAM_ID,
     associated_token_address,
@@ -52,6 +53,19 @@ def _compute_limit_ix(units: int = 1_400_000):
         Pubkey.from_string(COMPUTE_BUDGET_PROGRAM),
         bytes([COMPUTE_UNIT_LIMIT_IX]) + (units & 0xFFFFFFFF).to_bytes(4, "little"),
         [],
+    )
+
+
+def _is_activebin_revert(exc: Exception) -> bool:
+    """True if a deposit reverted because the active bin moved (retryable).
+
+    Covers the one-side strategy's ZeroLiquidity (3007/6007) and
+    ExceededBinSlippage (3004/6004) reverts that happen when the active bin
+    shifts between our fetch and the sim/send.
+    """
+    s = str(exc)
+    return any(
+        tok in s for tok in ("3007", "ZeroLiquidity", "3004", "6004", "6007")
     )
 
 
@@ -450,28 +464,41 @@ class ZapOutExecutor:
 
         await self._emit_progress(on_progress, 35, "Choosing range…")
 
-        positions: list[str] = []
         strategy_type = {
             "curve": CURVE_ONE_SIDE,
             "bidask": BID_ASK_ONE_SIDE,
         }.get((strategy or "spot").lower(), SPOT_ONE_SIDE)
 
-        # The one-side strategy can revert with ZeroLiquidity (3007) if the active
-        # bin moves between our fetch and the sim/send (slippage window). Refresh
-        # the active bin and retry the whole deposit when that happens.
+        # The one-side strategy reverts with ZeroLiquidity (3007) when the active
+        # bin drops below the deposit's min bin. The range is a bid-side range whose
+        # top is pinned to the active bin, so a fast price drop between our fetch
+        # and the sim/send leaves it unfillable. On each retry we refresh the active
+        # bin AND widen the range downward so a moving active bin stays inside the
+        # fillable bid-side range, and we raise max_active_bin_slippage so the
+        # program doesn't reject the deposit on slippage before it can fill. A drop
+        # beyond the slippage window surfaces as ExceededBinSlippage (3004) which we
+        # also treat as retryable.
         #
         # SAFETY NET: once any chunk CONFIRMS on-chain, we never retry or report
         # a plain failure — any later chunk error only logs and we return success
         # with the confirmed positions. This guarantees we can't leave a "confirmed
         # but reported failed" position that a caller would duplicate.
+        max_open_retries = 8
+        widen_step = 40
+        max_bin_slippage = 500
         last_open_err: Exception | None = None
         positions: list[str] = []
-        for attempt in range(4):
+        for attempt in range(max_open_retries):
             opened_here: list[str] = []
+            retry_bins = bins + attempt * widen_step
             try:
                 active_id = await self._pool_active_bin(client, lb_pair)
                 upper = active_id
-                lower = active_id - (bins - 1)
+                lower = active_id - (retry_bins - 1)
+                clamped = await self._clamp_range_to_existing(client, lb_pair, lower, upper)
+                if clamped is None:
+                    raise ZapOutError("pool has no initialized bin arrays to deposit into")
+                lower, upper = clamped
                 total_bin_ids = list(range(lower, upper + 1))
                 chunks = [
                     total_bin_ids[i : i + 70]
@@ -520,7 +547,7 @@ class ZapOutExecutor:
                         token_program=py,
                         amount=chunk_amount,
                         active_id=active_id,
-                        max_active_bin_slippage=200,
+                        max_active_bin_slippage=max_bin_slippage,
                         min_bin_id=cl,
                         max_bin_id=cu,
                         strategy_type=strategy_type,
@@ -567,12 +594,13 @@ class ZapOutExecutor:
                     positions = opened_here
                     break
                 last_open_err = exc
-                if "3007" not in str(exc) and "ZeroLiquidity" not in str(exc):
+                if not _is_activebin_revert(exc):
                     raise
                 logger.warning(
-                    "open deposit ZeroLiquidity (attempt %d/4); refreshing active bin", attempt + 1
+                    "open deposit active-bin revert (attempt %d/%d); widening range to %d bins",
+                    attempt + 1, max_open_retries, retry_bins,
                 )
-                if attempt < 3:
+                if attempt < max_open_retries - 1:
                     await asyncio.sleep(1 + attempt)
                 continue
             except Exception as exc:  # noqa: BLE001
@@ -1473,6 +1501,30 @@ class ZapOutExecutor:
         if len(d) < 84:
             raise ZapOutError(f"pool account too small ({len(d)} bytes)")
         return int.from_bytes(d[76:80], "little", signed=True)
+
+    async def _clamp_range_to_existing(
+        self, client, lb_pair: Pubkey, lower: int, upper: int
+    ) -> tuple[int, int] | None:
+        """Trim [lower, upper] so both boundary bin arrays exist on-chain.
+
+        The one-side strategy is deposited into bins whose bin arrays must exist
+        as accounts. When we widen the range (to ride out a fast-moving active
+        bin) we must not target bin arrays the pool never initialized, otherwise
+        the deposit fails with a bin-array-not-found error. This clamps the range
+        to the pool's actually-initialized arrays (which always bracket the active
+        bin). Returns None if no valid range can be found.
+        """
+        low_idx = bin_id_to_bin_array_index(lower)
+        while not await self._account_exists(client, bin_array_pda(lb_pair, low_idx)):
+            low_idx += 1
+            if low_idx > bin_id_to_bin_array_index(upper):
+                return None
+        up_idx = bin_id_to_bin_array_index(upper)
+        while not await self._account_exists(client, bin_array_pda(lb_pair, up_idx)):
+            up_idx -= 1
+            if up_idx < low_idx:
+                return None
+        return low_idx * MAX_BIN_PER_ARRAY, up_idx * MAX_BIN_PER_ARRAY + (MAX_BIN_PER_ARRAY - 1)
 
     async def _bitmap_addr(self, client, lb_pair: Pubkey) -> Pubkey:
         pda = bin_array_bitmap_extension_pda(lb_pair)
