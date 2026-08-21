@@ -184,13 +184,15 @@ class FakeExecutor:
         self.calls.append(("zap_out", pos.position_address))
         return type("P", (), {"ok": True, "error": None})()
 
-    async def rebalance(self, pos, strategy="spot", bins=50):
-        self.calls.append(("rebalance", pos.position_address, strategy, bins))
+    async def rebalance(self, pos, strategy="spot", bins=50, amount_sol=None):
+        self.calls.append(("rebalance", pos.position_address, strategy, bins, amount_sol))
 
 
 async def test_rebalance_calls_executor_rebalance_live(tmp_path):
     store = Store(tmp_path / "state.json")
-    store.set_position_state("p1", {REBALANCE_KEY: True, "strategy": "bidask", "bins": 70})
+    store.set_position_state(
+        "p1", {REBALANCE_KEY: True, "strategy": "bidask", "bins": 70, "last_amount_sol": 2.5}
+    )
     events = []
 
     async def notify(monitor, event, payload):
@@ -204,6 +206,7 @@ async def test_rebalance_calls_executor_rebalance_live(tmp_path):
     hit = next((c for c in ex.calls if c[0] == "rebalance"), None)
     assert hit is not None
     assert hit[2] == "bidask" and hit[3] == 70
+    assert hit[4] == 2.5, "rebalance must carry the original SOL amount (copy identically)"
 
 
 async def test_dry_run_does_not_execute(tmp_path):
@@ -568,7 +571,7 @@ class FakeSkippedExecutor:
     async def zap_out(self, pos):
         raise AssertionError("zap_out must not be called on a skipped rebalance")
 
-    async def rebalance(self, pos, strategy="spot", bins=50):
+    async def rebalance(self, pos, strategy="spot", bins=50, amount_sol=None):
         self.calls.append("rebalance")
         return {
             "ok": False,

@@ -113,3 +113,7 @@ validate at startup.
   position, so a later price jump above range never re-triggered. Guard-rail: rebalance is
   repeatable — record `rebal_fired_at` and only suppress re-firing within a
   `REBALANCE_COOLDOWN_MIN` window; clear it when the user toggles rebalance back on.
+- Rebalance not copying the closed setup: reopened positions got a fresh strategy/bins and a
+  recomputed SOL amount. Guard-rail: `rebalance(amount_sol=...)` accepts the stored original
+  amount; open + autofarm persist `last_amount_sol`; `_copy_protections_to` carries strategy,
+  bins, capital, TP/SL/Price-SL and Rebalance so the reopened position is a faithful clone.

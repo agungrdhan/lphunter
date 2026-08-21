@@ -116,7 +116,7 @@ class GmgnClient:
         return self.quality_score(sec)
 
     async def summary(self, mint: str) -> dict | None:
-        """Cached {score, volume_5m, holders, market_cap, total_fee_sol} for a token."""
+        """Cached {score, volume_5m, holders, market_cap, supply, total_fee_sol} for a token."""
         data = await self.audit(mint)
         if not data:
             return None
@@ -131,6 +131,7 @@ class GmgnClient:
             "volume_5m": self._num(price, "volume_5m"),
             "holders": self._num(data, "holders", "holder_count"),
             "market_cap": mcap,
+            "supply": supply,
             "total_fee_sol": fee_sol,
         }
 

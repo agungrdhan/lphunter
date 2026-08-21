@@ -1,7 +1,9 @@
 from meteorabot.formatting import (
     ascii_progress_bar,
+    fmt_mcap,
     fmt_pct,
     fmt_usd,
+    format_position,
     percent_below_lower,
     range_progress,
 )
@@ -65,6 +67,27 @@ def test_fmt_usd():
     assert fmt_usd(1234.6) == "$1,235"
     assert fmt_usd(12.34) == "$12.34"
     assert fmt_usd(-0.123, sign=True) == "-$0.1230"
+
+
+def test_fmt_mcap():
+    assert fmt_mcap(5_000_000) == "$5.00M"
+    assert fmt_mcap(1.2e9) == "$1.20B"
+    assert fmt_mcap(2500) == "$2.50K"
+    assert fmt_mcap(99.5) == "$99.50"
+
+
+def test_format_position_mcap():
+    """Range should render as market cap when a factor is provided."""
+    out = format_position(_pos(min_price=1e-7, max_price=2e-7, active=1.5e-7), mcap_factor=5e6)
+    assert "(mcap)" in out
+    assert "current:" in out
+    assert "M" in out  # compact $X.XXM formatting
+
+
+def test_format_position_no_mcap_falls_back():
+    out = format_position(_pos(min_price=100.0, max_price=200.0, active=150.0))
+    assert "(mcap)" not in out
+    assert "100.0000 ─── 200.0000" in out
 
 
 def test_fmt_pct():

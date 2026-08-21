@@ -769,16 +769,18 @@ class ZapOutExecutor:
         except Exception as exc:
             logger.warning("close_empty_position failed (leaving as-is): %s", exc)
 
-    async def rebalance(self, pos, strategy="spot", bins=50) -> dict:
+    async def rebalance(self, pos, strategy="spot", bins=50, amount_sol: float | None = None) -> dict:
         meta = await self._pool_meta(pos.pool_address)
         ty = meta.get("token_y") or {}
         sol_price = float(ty.get("price") or 0)
-        total_usd = pos.unrealized.balance_token_x.usd_float + pos.unrealized.balance_token_y.usd_float
-        if sol_price > 0:
-            amount_sol = total_usd / sol_price
-        else:
-            # never treat a USD figure as SOL (would over-encumber the wallet)
-            amount_sol = pos.liquidity_usd / 150.0 if pos.liquidity_usd > 0 else 0.0
+        if amount_sol is None or amount_sol <= 0:
+            # Recompute from the position's current value only as a fallback.
+            total_usd = pos.unrealized.balance_token_x.usd_float + pos.unrealized.balance_token_y.usd_float
+            if sol_price > 0:
+                amount_sol = total_usd / sol_price
+            else:
+                # never treat a USD figure as SOL (would over-encumber the wallet)
+                amount_sol = pos.liquidity_usd / 150.0 if pos.liquidity_usd > 0 else 0.0
         if not self.settings.rebalance_reopen:
             # SAFETY NET: a rebalance is close-AND-reopen. If reopening is
             # disabled, closing first would strand the capital in SOL with no

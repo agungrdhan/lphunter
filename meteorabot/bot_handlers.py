@@ -672,11 +672,12 @@ class BotApp:
             return ["No open DLMM positions found." + (f"\n\n{hint}" if hint else "")]
         blocks: list[str] = []
         enr = await self._enrich_positions(positions)  # {position_address: {label}}
+        mcap = await self._position_mcap_factors(positions)
         for i, pos in enumerate(positions, start=1):
             if i > 1:
                 blocks.append(DIVIDER)
             st = self.store.positions_state().get(pos.position_address) or {}
-            block = format_position(pos, i, state=st)
+            block = format_position(pos, i, state=st, mcap_factor=mcap.get(pos.position_address))
             tp, sl = st.get(TP_KEY), st.get(SL_KEY)
             sl_edge = st.get(SL_EDGE_KEY)
             tp_txt = f"+{tp}%" if tp else "off"
@@ -690,6 +691,44 @@ class BotApp:
             blocks.append(block)
         summary = format_portfolio_summary(total, len(positions))
         return [summary, "", *blocks]
+
+    async def _position_mcap_factors(self, positions: list[Position]) -> dict:
+        """{position_address: USD-per-token factor} so the range can render as market cap.
+
+        Market cap = token price (in SOL) × supply × SOL→USD. We derive the factor as
+        supply × SOL/USD price (the SOL price is fetched once and cached). Best-effort:
+        returns {} when GMGN/supply is unavailable (caller falls back to raw price).
+        """
+        out: dict = {}
+        if not positions or not self.gmgn or not self.gmgn.enabled:
+            return out
+        sol_usd = getattr(self, "_sol_usd_cache", None)
+        if sol_usd is None:
+            try:
+                summ = await self.gmgn.summary("So11111111111111111111111111111111111111112")
+                px = (await self.gmgn.token_info("So11111111111111111111111111111111111111112") or {}).get("price") or {}
+                sol_usd = float(px.get("price") or 0) or 0.0
+            except Exception:
+                sol_usd = 0.0
+            self._sol_usd_cache = sol_usd
+        if sol_usd <= 0:
+            return out
+        import asyncio
+
+        sem = asyncio.Semaphore(1)
+        seen: dict[str, float] = {}
+        for pos in positions:
+            mint = pos.token_x_mint
+            if not mint:
+                continue
+            if mint not in seen:
+                async with sem:
+                    summ = await self.gmgn.summary(mint)
+                seen[mint] = float((summ or {}).get("supply") or 0)
+            supply = seen.get(mint) or 0
+            if supply > 0:
+                out[pos.position_address] = supply * sol_usd
+        return out
 
     async def _enrich_positions(self, positions: list[Position]) -> dict:
         """Return {position_address: 'GMGN 5m Vol / Volatility'} lines (best-effort)."""
@@ -825,7 +864,8 @@ class BotApp:
                 return None
 
         title = html_bold("🔄 Rebalance completed — new position created")
-        block = format_position(new_pos, state=st)
+        mcap = await self._position_mcap_factors([new_pos])
+        block = format_position(new_pos, state=st, mcap_factor=mcap.get(new_pos.position_address))
         lines = [title, block]
         tp, sl = st.get(TP_KEY), st.get(SL_KEY)
         slp = st.get(SL_EDGE_KEY)
@@ -1979,6 +2019,7 @@ class BotApp:
                     st = dict(self.store.positions_state().get(addr) or {})
                     st["strategy"] = data.get("strategy", "spot")
                     st["bins"] = int(data.get("bins", 50))
+                    st["last_amount_sol"] = float(data["amount"])
                     self.store.set_position_state(addr, st)
             except Exception:
                 logger.warning("could not persist open strategy", exc_info=True)

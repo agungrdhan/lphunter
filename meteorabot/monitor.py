@@ -118,15 +118,19 @@ class Monitor:
         return (time.time() - fired_at) >= self.settings.rebalance_cooldown_min * 60
 
     def _copy_protections_to(self, old_pos, old_st: dict, new_addrs: list[str], used_extra: dict | None = None) -> None:
-        """Carry over TP/SL/Price-SL/Rebalance/strategy/bins to a rebalanced position (armed fresh).
+        """Carry over the full setup to a rebalanced position (armed fresh).
 
-        `used_extra` carries the consumed trigger flags (e.g. {"rebal": True}) so the
-        freshly-reopened position does NOT immediately re-trigger the same action.
+        Copies strategy, bin range, capital (last_amount_sol), TP/SL/Price-SL and
+        Rebalance so the reopened position is a faithful clone of the one that
+        was closed. `used_extra` carries the consumed trigger flags (e.g.
+        {"rebal": True}) so the fresh position does NOT immediately re-trigger.
         """
         new_st = {
             "strategy": self._resolve_strategy(old_st),
             "bins": int(old_st.get("bins") or self._auto_cfg().get("bins", 70) or 70),
         }
+        if old_st.get("last_amount_sol"):
+            new_st["last_amount_sol"] = float(old_st["last_amount_sol"])
         for key in (TP_KEY, SL_KEY, SL_EDGE_KEY):
             if old_st.get(key) is not None:
                 new_st[key] = old_st.get(key)
@@ -314,6 +318,8 @@ class Monitor:
                         "bins": int(rec.get("bins", 50)),
                         **{k: v for k, v in (rec.get("protections") or {}).items() if v is not None},
                     }
+                    if rec.get("amount_sol"):
+                        base["last_amount_sol"] = float(rec["amount_sol"])
                     if rec.get("rebalance"):
                         base[REBALANCE_KEY] = True
                     # Consume the rebalance flag on the re-opened position so it
@@ -546,6 +552,8 @@ class Monitor:
                                     strategy=self._resolve_strategy(st),
                                     bins=int(st.get("bins")
                                              or self._auto_cfg().get("bins", 70) or 70),
+                                    amount_sol=float(st.get("last_amount_sol") or 0)
+                                    or None,
                                 ),
                                 timeout=180,
                             )

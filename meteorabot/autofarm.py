@@ -402,6 +402,7 @@ class AutoFarm:
             st = dict(self.store.positions_state().get(addr) or {})
             st["strategy"] = strategy
             st["bins"] = bins
+            st["last_amount_sol"] = amount
             if cfg.get("tp") is not None:
                 st["tp"] = float(cfg.get("tp"))
             if cfg.get("sl") is not None:
