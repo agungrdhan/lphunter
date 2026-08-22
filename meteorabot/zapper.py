@@ -574,7 +574,9 @@ class ZapOutExecutor:
                         )
                     # Re-sign with a FRESH blockhash immediately before sending so
                     # the released tx can't be silently dropped on an expired block.
-                    bh2 = (await client.get_latest_blockhash("final")).value.blockhash
+                    # Use the same "confirmed" commitment the rest of the flow uses
+                    # ("final" is rejected by this solana-py version as a string).
+                    bh2 = (await client.get_latest_blockhash("confirmed")).value.blockhash
                     tx2 = Transaction.new_with_payer(ix_list, owner)
                     tx2.sign([keypair, new_pos], bh2)
                     try:
