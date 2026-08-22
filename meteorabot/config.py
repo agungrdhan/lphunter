@@ -140,6 +140,13 @@ class Settings:
     volume_gmgn_5m_min: float = field(
         default_factory=lambda: float(os.getenv("VOLUME_GMGN_5M_MIN", "75000"))
     )
+    exclude_token_mints: tuple = field(
+        default_factory=lambda: tuple(
+            m.strip()
+            for m in os.getenv("EXCLUDE_TOKEN_MINTS", "").split(",")
+            if m.strip()
+        )
+    )
     new_pool_tvl_threshold: float = field(
         default_factory=lambda: float(os.getenv("NEW_POOL_TVL_THRESHOLD", "10000"))
     )

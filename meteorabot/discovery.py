@@ -23,7 +23,7 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 EXCLUDE_QUOTES = {"USDC", "USDT", "USD1", "HYPE", "BTC", "CBBTC", "XST"}
 
 
-def is_sol_meme_pool(pool: dict) -> bool:
+def is_sol_meme_pool(pool: dict, excluded_mints=frozenset()) -> bool:
     """True if the pool pairs against SOL and the counterpart isn't on the exclusion list."""
     tx = pool.get("token_x") or {}
     ty = pool.get("token_y") or {}
@@ -32,6 +32,8 @@ def is_sol_meme_pool(pool: dict) -> bool:
     if tx_mint != SOL_MINT and ty_mint != SOL_MINT:
         return False
     if tx_sym in EXCLUDE_QUOTES or ty_sym in EXCLUDE_QUOTES:
+        return False
+    if tx_mint in excluded_mints or ty_mint in excluded_mints:
         return False
     return True
 
@@ -115,6 +117,9 @@ class DiscoveryScanner:
         await self._check_volume()
         return False
 
+    def _excluded(self) -> frozenset:
+        return frozenset(self.settings.exclude_token_mints or ())
+
     async def _check_new_pools(self, bootstrap: bool) -> None:
         threshold = self.settings.new_pool_tvl_threshold
         fresh_ms = self.settings.new_pool_fresh_minutes * 60_000
@@ -155,7 +160,7 @@ class DiscoveryScanner:
                     addr
                     and (now_ms - (pool.get("created_at") or 0)) <= fresh_ms
                     and float(pool.get("tvl") or 0) >= threshold
-                    and is_sol_meme_pool(pool)
+                    and is_sol_meme_pool(pool, self._excluded())
                 ):
                     alerted[addr] = now_ms
             self.store.set(NEW_KEY, alerted)
@@ -167,7 +172,7 @@ class DiscoveryScanner:
             for pool in pools
             if (now_ms - (pool.get("created_at") or 0)) <= fresh_ms
             and float(pool.get("tvl") or 0) >= threshold
-            and is_sol_meme_pool(pool)
+            and is_sol_meme_pool(pool, self._excluded())
         ]
 
         fresh_alerts: list[dict] = []
@@ -223,7 +228,7 @@ class DiscoveryScanner:
             return
 
         pools = data.get("data") or []
-        pools = [p for p in pools if is_sol_meme_pool(p)]
+        pools = [p for p in pools if is_sol_meme_pool(p, self._excluded())]
         candidates = [
             p for p in pools if p.get("address") and p["address"] not in alerted
         ][: top_n * 6]

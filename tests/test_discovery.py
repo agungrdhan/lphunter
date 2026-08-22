@@ -140,6 +140,31 @@ async def test_new_pool_grows_to_tvl_alerts(tmp_path):
     assert sum(1 for e, _ in events if e == "new_pool") == 1
 
 
+async def test_excluded_token_mint_not_notified(tmp_path):
+    """A pool whose counterpart token is in EXCLUDE_TOKEN_MINTS must not trigger
+    a new-pool alert (the PUMP exclusion case)."""
+    store = Store(tmp_path / "state.json")
+    events = []
+
+    async def notify(scout, event, payload):
+        events.append((event, payload))
+
+    now = int(time.time() * 1000)
+    fresh = pool("PPPP", "PUMP", 50000, now - 2 * 60 * 1000)
+    fresh["token_x"] = {
+        "address": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+        "symbol": "PUMP",
+    }
+    http = FakeHttp(pools=[fresh])
+    settings = make_settings(exclude_token_mints=("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",))
+    scout = DiscoveryScanner(settings, store, notify, http=http)
+    await scout._cycle(bootstrap=True)
+    assert events == []
+
+    await scout._cycle(bootstrap=False)
+    assert not [e for e, _ in events if e == "new_pool"]
+
+
 async def test_old_pool_not_alerted_after_bootstrap(tmp_path):
     store = Store(tmp_path / "state.json")
     events = []

@@ -68,6 +68,9 @@ class AutoFarm:
     def config(self) -> dict:
         return {**DEFAULTS, **(self.store.get(AUTOMATION_KEY) or {})}
 
+    def _excluded(self) -> frozenset:
+        return frozenset(self.settings.exclude_token_mints or ())
+
     def save_config(self, cfg: dict) -> None:
         merged = {**DEFAULTS, **cfg}
         self.store.set(AUTOMATION_KEY, merged)
@@ -199,7 +202,7 @@ class AutoFarm:
                 ).json()
                 for p in (j.get("data") or []):
                     if (
-                        is_sol_meme_pool(p)
+                        is_sol_meme_pool(p, self._excluded())
                         and p.get("address") not in seen
                         and float(p.get("tvl") or 0)
                         >= self.settings.new_pool_tvl_threshold
@@ -221,7 +224,7 @@ class AutoFarm:
                 ).json()
                 for p in (j.get("data") or []):
                     if (
-                        is_sol_meme_pool(p)
+                        is_sol_meme_pool(p, self._excluded())
                         and p.get("address") not in seen
                         and (now_ms - (p.get("created_at") or 0)) <= fresh_ms
                         and float(p.get("tvl") or 0)
@@ -325,7 +328,7 @@ class AutoFarm:
             if p.get("address") in seen:
                 continue
             seen.add(p["address"])
-            if is_sol_meme_pool(p):
+            if is_sol_meme_pool(p, self._excluded()):
                 uniq.append(p)
         eligible: list[dict] = []
         for p in uniq:

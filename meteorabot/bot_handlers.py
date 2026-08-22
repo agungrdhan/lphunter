@@ -159,6 +159,9 @@ class BotApp:
             self.executor.reset_keypair()
         return addr
 
+    def _excluded(self) -> frozenset:
+        return frozenset(self.settings.exclude_token_mints or ())
+
     @property
     def token(self) -> str:
         if not self.settings.telegram_bot_token:
@@ -1382,7 +1385,7 @@ class BotApp:
                 )
             ).json()
             raw = j.get("data") or []
-            cands = [p for p in raw if is_sol_meme_pool(p)][:80]
+            cands = [p for p in raw if is_sol_meme_pool(p, self._excluded())][:80]
             sem = asyncio.Semaphore(10)
 
             async def vol5m(addr: str) -> tuple:
@@ -1514,7 +1517,7 @@ class BotApp:
                     },
                 )
             ).json()
-        cands = [p for p in (j.get("data") or []) if is_sol_meme_pool(p)][:100]
+        cands = [p for p in (j.get("data") or []) if is_sol_meme_pool(p, self._excluded())][:100]
         fresh = [
             p
             for p in cands
