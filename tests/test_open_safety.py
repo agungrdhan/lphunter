@@ -255,9 +255,10 @@ async def test_rebalance_reopen_disabled_skips_close(tmp_path, monkeypatch):
 
 
 async def test_rebalance_reopen_enabled_proceeds(tmp_path, monkeypatch):
-    """With REBALANCE_REOPEN enabled, rebalance proceeds to close + reopen."""
+    """With REBALANCE_REOPEN enabled, rebalance proceeds to close + reopen FRESH
+    at the current price (must NOT reuse a contingent funded position)."""
     import asyncio
-    from meteorabot.models import Position, UnrealizedPnl
+    from meteorabot.models import Position, TokenAmount, UnrealizedPnl
 
     ex = ZapOutExecutor.__new__(ZapOutExecutor)
     ex.settings = make_settings(tmp_path, rebalance_reopen=True)
@@ -275,7 +276,12 @@ async def test_rebalance_reopen_enabled_proceeds(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ZapOutExecutor, "_pool_meta", _pool_meta)
 
+    closed = {"n": 0}
+    opened = {"n": 0}
+
     async def _zap_out(self, pos, on_progress=None):
+        closed["n"] += 1
+        # returns funds after close (sol_price=100, so 100 USD = 1.0 SOL)
         return type("P", (), {"ok": True, "error": None})()
 
     monkeypatch.setattr(ZapOutExecutor, "zap_out", _zap_out)
@@ -283,22 +289,28 @@ async def test_rebalance_reopen_enabled_proceeds(tmp_path, monkeypatch):
     async def _pool_volatility_pct(self, pool_address):
         return 5.0
 
-    async def _existing_pool_position(self, pool_address):
-        return "EXISTINGPOSITION000000000000000000000000000000000000000"
+    async def _open_position(self, amount_sol, pool_address, strategy="spot", bins=50, **kw):
+        opened["n"] += 1
+        return {"ok": True, "position": "NEWPOSITION0000000000000000000000000000000000000000", "positions": ["NEWPOSITION0000000000000000000000000000000000000000"]}
 
     monkeypatch.setattr(ZapOutExecutor, "_pool_volatility_pct", _pool_volatility_pct)
-    monkeypatch.setattr(ZapOutExecutor, "_existing_pool_position", _existing_pool_position)
+    monkeypatch.setattr(ZapOutExecutor, "open_position", _open_position)
 
     pos = Position(
         position_address="p1",
         pool_address="pool",
         token_x="TOAD",
         token_y="SOL",
-        unrealized=UnrealizedPnl(balances=100.0),
+        unrealized=UnrealizedPnl(
+            balances=100.0,
+            balance_token_x=TokenAmount(usd="0"),
+            balance_token_y=TokenAmount(usd="100"),
+        ),
     )
     res = await ex.rebalance(pos)
     assert res.get("ok") is True
-    assert res.get("position") == "EXISTINGPOSITION000000000000000000000000000000000000000"
+    assert opened["n"] == 1, "rebalance must open a FRESH position (not reuse)"
+    assert closed["n"] == 1
 
 
 async def test_claim_close_zeroliquidity_recovers(tmp_path, monkeypatch):

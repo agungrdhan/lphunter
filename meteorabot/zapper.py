@@ -327,6 +327,7 @@ class ZapOutExecutor:
         strategy: str,
         bins: int,
         on_progress=None,
+        force_new: bool = False,
     ) -> dict:
         result: dict = {"ok": False, "error": None, "position": None, "range": None}
         try:
@@ -350,20 +351,25 @@ class ZapOutExecutor:
             # HARD GUARD: never create a duplicate position. If the wallet already
             # holds a funded position in this exact pool, refuse to open a fresh
             # one and instead "reuse" the existing — whatever the caller (autofarm,
-            # rebalance reopen, queued reopen, or manual) requested.
-            existing_addr = await self._existing_pool_position(pool_address)
-            if existing_addr is not None:
-                logger.info(
-                    "open_position guard: position already exists in pool; not opening duplicate (%s)",
-                    existing_addr,
-                )
-                await self._emit_progress(on_progress, 100, "Position already open — reusing")
-                return {
-                    "ok": True,
-                    "position": existing_addr,
-                    "positions": [existing_addr],
-                    "reused": True,
-                }
+            # queued reopen, or manual) requested.
+            #
+            # EXCEPTION: a rebalanced reopen passes force_new=True — a rebalance
+            # exists to centre a FRESH position at the current price, and reusing a
+            # contingent funded position defeats that (the old range stays sticky).
+            if not force_new:
+                existing_addr = await self._existing_pool_position(pool_address)
+                if existing_addr is not None:
+                    logger.info(
+                        "open_position guard: position already exists in pool; not opening duplicate (%s)",
+                        existing_addr,
+                    )
+                    await self._emit_progress(on_progress, 100, "Position already open — reusing")
+                    return {
+                        "ok": True,
+                        "position": existing_addr,
+                        "positions": [existing_addr],
+                        "reused": True,
+                    }
 
             async with self._op_lock:
                 async with AsyncClient(self.settings.solana_rpc_url) as client:
@@ -818,20 +824,16 @@ class ZapOutExecutor:
         last_err: str = "unknown"
         for attempt in range(4):
             try:
-                # Idempotency: a prior retry (or an earlier autofarm open) may
-                # already have created a funded position in this pool. Reuse it
-                # rather than opening another (prevents duplicate positions).
-                existing = await self._existing_pool_position(pos.pool_address)
-                if existing is not None:
-                    logger.info(
-                        "reopen: funded position already exists in pool; reusing %s", existing
-                    )
-                    return {"ok": True, "position": existing, "positions": [existing]}
+                # Force a FRESH open at the current price. The old position was
+                # already closed by zap_out; do NOT reuse a contingent funded
+                # position in the pool (that would leave a sticky old-range
+                # position "rebalanced" in name only).
                 res = await self.open_position(
                     pool_address=pos.pool_address,
                     amount_sol=amount_sol,
                     strategy=strategy,
                     bins=bins,
+                    force_new=True,
                 )
                 if res.get("ok"):
                     return res

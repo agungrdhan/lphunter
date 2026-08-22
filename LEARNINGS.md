@@ -122,3 +122,12 @@ validate at startup.
   dropped) position out of range and fired REBALANCE on an already-closed position. Guard-rail:
   a manual zap-out marks the position `user_closed`; the monitor then skips rebalance/TP/SL and
   auto-arming for it.
+- Rebalance "never fires" on a freshly-opened position: data API still reports pnl 100% and
+  the settle guard (<90s) silent-skips it. Guard-rail: the fast price pass validates with the
+  live ON-CHAIN price then runs rebalance DIRECTLY (`_check_pos(skip_guards=True)`), bypassing
+  the stale-API PnL/settle guards.
+- Rebalance reused a contingent funded position instead of re-centring: the open anti-duplicate
+  guard (`_existing_pool_position`) made a rebalanced reopen "reuse" whatever position already
+  existed in the pool, leaving a sticky old-range position. Guard-rail: rebalance passes
+  `force_new=True` so it always opens a FRESH position at the current price; reuse is limited
+  to normal autofarm/manual opens.

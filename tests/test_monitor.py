@@ -629,3 +629,35 @@ async def test_rebalance_skipped_keeps_position_and_consumes_trigger(tmp_path):
     assert zap_results[0]["ok"] is False
     assert zap_results[0]["skipped_rebalance"] is True
     assert "reopen disabled" in (zap_results[0]["error"] or "")
+
+
+async def test_fast_pass_rebalance_bypasses_stale_pnl_guard(tmp_path):
+    """The fast price pass must trigger a rebalance on a freshly-opened position
+    even while the data API still reports an impossible 100% PnL (unsettled) —
+    this is the Truth-coin case where rebalance 'never fired' because _check_pos
+    bailed on the stale-PnL guard."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    # Armed just now (<90s settle guard) AND API reports 100% PnL.
+    store.set_position_state(
+        "p1", {REBALANCE_KEY: True, ARMED_AT_KEY: _t.time() - 10}
+    )
+    events = []
+    calls = []
+
+    class _Ex:
+        async def rebalance(self, pos, strategy="spot", bins=50, amount_sol=None):
+            calls.append(("rebalance", strategy, bins, amount_sol))
+            return {"ok": True, "positions": ["NEWP"]}
+
+    monitor = Monitor(
+        FakeAPI([]), store, make_settings(tmp_path, auto_zap_dry_run=False), None,
+        zap_executor=_Ex(),
+    )
+    pos = make_position(active_px=0.00037, pnl_pct=100.0)  # stale 100% PnL
+    # _check_pos with skip_guards=True (what _fast_price_pass does) must NOT
+    # skip on the settle/100%-PnL guards and must run the rebalance.
+    await monitor._check_pos(pos, skip_guards=True)
+    assert calls, "rebalance must run despite stale 100% PnL + fresh settle window"
+    assert calls[0][0] == "rebalance"

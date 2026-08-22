@@ -367,18 +367,23 @@ class Monitor:
                     ):
                         hit = True
                 if hit:
-                    positions, _, _ = await self.api.all_open_positions(
-                        self.settings.wallet_address
-                    )
-                    fresh = next(
-                        (q for q in positions if q.position_address == p.position_address),
-                        None,
-                    )
-                    if fresh is not None:
-                        f = await self._live_pool_price(client, fresh)
-                        if f is not None:
-                            fresh.pool_active_price = f
-                        await self._check_pos(fresh)
+                    # Trigger was validated with the LIVE on-chain price. Run the
+                    # rebalance directly — do NOT re-route through _check_pos, whose
+                    # data-API PnL/settle guards would skip a freshly-opened
+                    # position that still reports 100% PnL.
+                    if st.get(REBALANCE_KEY) and self._rebalance_ready(st):
+                        positions, _, _ = await self.api.all_open_positions(
+                            self.settings.wallet_address
+                        )
+                        fresh = next(
+                            (q for q in positions if q.position_address == p.position_address),
+                            None,
+                        )
+                        if fresh is not None:
+                            f = await self._live_pool_price(client, fresh)
+                            if f is not None:
+                                fresh.pool_active_price = f
+                            await self._check_pos(fresh, skip_guards=True)
                     fired = True
                     break
         except Exception as exc:  # noqa: BLE001
@@ -446,7 +451,7 @@ class Monitor:
             logger.warning("dead-coin vol check failed for %s: %s", pool_address, exc)
             return False
 
-    async def _check_pos(self, pos: Position) -> None:
+    async def _check_pos(self, pos: Position, skip_guards: bool = False) -> None:
         states = self.store.positions_state()
         st = states.get(pos.position_address) or {}
         tp = st.get(TP_KEY)
@@ -471,20 +476,20 @@ class Monitor:
         # fire TP/SL/Rebalance until the position has warmed up, and ignore
         # impossible PnL (full loss) as an un-settled reading.
         armed_at = float(st.get(ARMED_AT_KEY) or 0)
-        if armed_at and (time.time() - armed_at) < SETTLE_SEC:
+        if not skip_guards and armed_at and (time.time() - armed_at) < SETTLE_SEC:
             logger.debug(
                 "position %s still settling (%.0fs ago); skipping trigger evaluation",
                 pos.position_address, time.time() - armed_at,
             )
             return
         pnl_pct = pos.pnl_pct
-        if pnl_pct <= -99.0:
+        if not skip_guards and pnl_pct <= -99.0:
             logger.warning(
                 "position %s reports pnl %.0f%% (impossible/unsettled); treating as not-settled, skipping",
                 pos.position_address, pnl_pct,
             )
             return
-        if pnl_pct >= 99.0:
+        if not skip_guards and pnl_pct >= 99.0:
             logger.warning(
                 "position %s reports pnl %.0f%% (impossible/unsettled); treating as not-settled, skipping",
                 pos.position_address, pnl_pct,
@@ -554,29 +559,7 @@ class Monitor:
             if not self.settings.auto_zap_dry_run and self.zap_executor is not None:
                 try:
                     if reason == "REBALANCE":
-                        try:
-                            re_res = await asyncio.wait_for(
-                                self.zap_executor.rebalance(
-                                    pos,
-                                    strategy=self._resolve_strategy(st),
-                                    bins=int(st.get("bins")
-                                             or self._auto_cfg().get("bins", 70) or 70),
-                                    amount_sol=float(st.get("last_amount_sol") or 0)
-                                    or None,
-                                ),
-                                timeout=180,
-                            )
-                        except asyncio.TimeoutError:
-                            logger.error(
-                                "rebalance for %s timed out; queuing reopen to retry", pos.position_address
-                            )
-                            re_res = {
-                                "ok": False,
-                                "error": "rebalance timed out",
-                                "closed": True,
-                                "amount_sol": st.get("last_amount_sol")
-                                or getattr(pos, "liquidity_usd", 0.0),
-                            }
+                        re_res = await self._run_rebalance(pos, st, used, used_key)
                         if re_res.get("ok") and re_res.get("positions"):
                             # Mark the same trigger consumed on the new position so it
                             # cannot immediately re-trigger (prevents rebalance loops).
@@ -677,6 +660,39 @@ class Monitor:
                             "skipped_rebalance": bool((re_res or {}).get("skipped")) if reason == "REBALANCE" else False,
                         },
                     )
+
+    async def _run_rebalance(self, pos, st: dict, used: dict, used_key: str) -> dict:
+        """Execute a rebalance that was already validated (price above range).
+
+        Extracted so both the scan path and the fast price pass can run it. The
+        fast pass calls this DIRECTLY (with a live on-chain price) rather than
+        re-routing through _check_pos, whose data-API PnL / settle guards would
+        skip a freshly-opened position that still reports 100% PnL.
+        """
+        try:
+            re_res = await asyncio.wait_for(
+                self.zap_executor.rebalance(
+                    pos,
+                    strategy=self._resolve_strategy(st),
+                    bins=int(st.get("bins")
+                             or self._auto_cfg().get("bins", 70) or 70),
+                    amount_sol=float(st.get("last_amount_sol") or 0)
+                    or None,
+                ),
+                timeout=180,
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "rebalance for %s timed out; queuing reopen to retry", pos.position_address
+            )
+            re_res = {
+                "ok": False,
+                "error": "rebalance timed out",
+                "closed": True,
+                "amount_sol": st.get("last_amount_sol")
+                or getattr(pos, "liquidity_usd", 0.0),
+            }
+        return re_res
 
     async def run_forever(self) -> None:
         interval = max(5, self.settings.scan_interval_sec)
