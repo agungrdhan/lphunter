@@ -95,8 +95,12 @@ def _url_btn(text: str, url: str) -> InlineKeyboardButton:
 
 
 def _meteora_pool_url(pool_address: str) -> str:
-    """Deep-link into the Meteora DLMM app for a given pool."""
-    return f"https://app.meteora.ag/pools/{pool_address}"
+    """Deep-link into the Meteora DLMM app for a given pool.
+
+    Uses the /dlmm/ route — /pools/ is the DAMM V1 app and would redirect to the
+    wrong page when opened from a mobile in-app browser.
+    """
+    return f"https://app.meteora.ag/dlmm/{pool_address}"
 
 
 def vol_tag(v: float) -> str:
