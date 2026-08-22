@@ -18,6 +18,7 @@ from meteorabot.monitor import Monitor
 from meteorabot.pnl import PnlTracker
 from meteorabot.reconciler import Reconciler
 from meteorabot.rug import RugGuard
+from meteorabot.sniper import CreatorSniper
 from meteorabot.watcher import PositionWatcher
 from meteorabot.store import Store
 from meteorabot.zapper import ZapOutExecutor
@@ -138,6 +139,14 @@ def main() -> None:
             app.bot_data["watcher_task"] = asyncio.get_running_loop().create_task(
                 watcher.run_forever()
             )
+        if settings.sniper_enabled and settings.sniper_target_wallet:
+            sniper = CreatorSniper(
+                settings, store, bot_app.notify, executor=executor
+            )
+            bot_app.sniper = sniper
+            app.bot_data["sniper_task"] = asyncio.get_running_loop().create_task(
+                sniper.run_forever()
+            )
 
     async def stop_monitor(app: Application) -> None:
         task = app.bot_data.get("monitor_task")
@@ -161,6 +170,9 @@ def main() -> None:
         wtask = app.bot_data.get("watcher_task")
         if wtask is not None:
             wtask.cancel()
+        stask = app.bot_data.get("sniper_task")
+        if stask is not None:
+            stask.cancel()
         if bot_app.monitor is not None:
             bot_app.monitor.request_stop()
         if getattr(bot_app, "scout", None) is not None:

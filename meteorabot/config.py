@@ -96,6 +96,31 @@ class Settings:
     watcher_interval_sec: int = field(
         default_factory=lambda: int(os.getenv("WATCHER_INTERVAL_SEC", "180"))
     )
+    sniper_enabled: bool = field(
+        default_factory=lambda: os.getenv("SNIPER_ENABLED", "false").lower()
+        == "true"
+    )
+    sniper_target_wallet: str = field(
+        default_factory=lambda: os.getenv("SNIPER_TARGET_WALLET", "")
+    )
+    sniper_mode: str = field(
+        default_factory=lambda: os.getenv("SNIPER_MODE", "manual").lower()
+    )
+    sniper_buy_sol: float = field(
+        default_factory=lambda: float(os.getenv("SNIPER_BUY_SOL", "0.2"))
+    )
+    sniper_hold_sec: int = field(
+        default_factory=lambda: int(os.getenv("SNIPER_HOLD_SEC", "7"))
+    )
+    sniper_tp_pct: float = field(
+        default_factory=lambda: float(os.getenv("SNIPER_TP_PCT", "15"))
+    )
+    sniper_sl_pct: float = field(
+        default_factory=lambda: float(os.getenv("SNIPER_SL_PCT", "10"))
+    )
+    sniper_poll_sec: int = field(
+        default_factory=lambda: int(os.getenv("SNIPER_POLL_SEC", "2"))
+    )
     pnl_enabled: bool = field(
         default_factory=lambda: os.getenv("PNL_ENABLED", "true").lower()
         == "true"

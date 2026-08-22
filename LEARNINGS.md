@@ -131,3 +131,8 @@ validate at startup.
   existed in the pool, leaving a sticky old-range position. Guard-rail: rebalance passes
   `force_new=True` so it always opens a FRESH position at the current price; reuse is limited
   to normal autofarm/manual opens.
+- Creator sniper (new feature): watch a target token-creator wallet; detect a "new buy" by the
+  on-chain token balance delta (post - pre) for the target wallet, not by trusting any single
+  DEX program ID. Note: the RPC `get_transaction` jsonParsed shape nests the status meta at
+  `value.transaction.meta` (not `value.meta`). Jupiter swaps reuse `_jup_swap`. Auto mode is
+  gated by the same dry-run flag as zap-out.

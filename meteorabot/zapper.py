@@ -1365,6 +1365,56 @@ class ZapOutExecutor:
         ).value
         await self._wait_confirmation(client, sig)
 
+    async def sniper_buy(
+        self, mint: str, amount_sol: float, on_progress=None
+    ) -> dict:
+        """Buy `amount_sol` SOL of a token via Jupiter. Used by the creator sniper."""
+        from solana.rpc.async_api import AsyncClient as _AC
+
+        if amount_sol <= 0:
+            return {"ok": False, "error": "amount must be > 0"}
+        keypair = self._load_keypair()
+        owner = keypair.pubkey()
+        try:
+            amount_raw = int(amount_sol * 1e9)
+            if on_progress:
+                await on_progress(20, "Quoting…")
+            async with _AC(self.settings.solana_rpc_url) as client:
+                if on_progress:
+                    await on_progress(40, "Swapping…")
+                await self._jup_swap(
+                    client, keypair, owner, SOL_MINT, amount_raw, mint
+                )
+            if on_progress:
+                await on_progress(100, "Done")
+            return {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("sniper_buy %s failed: %s", mint, exc)
+            return {"ok": False, "error": str(exc)}
+
+    async def sniper_sell(self, mint: str) -> dict:
+        """Sell the entire wallet balance of a token back to SOL via Jupiter."""
+        from solders.pubkey import Pubkey as _PK
+        from solana.rpc.async_api import AsyncClient as _AC
+
+        keypair = self._load_keypair()
+        owner = keypair.pubkey()
+        try:
+            token_pub = _PK.from_string(mint)
+            async with _AC(self.settings.solana_rpc_url) as client:
+                token_program = await self._token_program(client, token_pub)
+                ata = associated_token_address(owner, token_pub, token_program)
+                amount_raw = await self._account_balance(client, ata)
+                if amount_raw <= 0:
+                    return {"ok": True, "skipped": True}
+                await self._jup_swap(
+                    client, keypair, owner, mint, amount_raw, SOL_MINT
+                )
+            return {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("sniper_sell %s failed: %s", mint, exc)
+            return {"ok": False, "error": str(exc)}
+
     async def _reopen(
         self,
         pos: Position,

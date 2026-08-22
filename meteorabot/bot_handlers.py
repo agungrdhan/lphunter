@@ -681,6 +681,45 @@ class BotApp:
                     f"and recovered their claimable fees.",
                     parse_mode="HTML",
                 )
+            elif event == "sniper_new_buy":
+                mint = payload.get("mint", "")
+                amount_sol = float(self.settings.sniper_buy_sol or 0)
+                lines = [
+                    html_bold("🎯 SNIPER — New Buy detected"),
+                    f"Token: `{mint}`",
+                    f"Target bought a fresh token. Recommended buy: "
+                    f"<b>{amount_sol:.2f} SOL</b>.",
+                ]
+                if self.settings.auto_zap_dry_run:
+                    lines.append("")
+                    lines.append(
+                        "🛟 Dry-run: AUTO_ZAP_DRY_RUN is on — Buy button disabled."
+                    )
+                    kb = self._back_keyboard()
+                else:
+                    kb = InlineKeyboardMarkup(
+                        [
+                            [_btn("🟢 Buy now", f"snipbuy:{mint}")],
+                            [_btn("🔙 Back", "nav:home")],
+                        ]
+                    )
+                await app.bot.send_message(
+                    chat_id, "\n".join(lines), reply_markup=kb, parse_mode="HTML"
+                )
+            elif event == "sniper_result":
+                mint = payload.get("mint", "")
+                action = payload.get("action", "")
+                trigger = payload.get("trigger")
+                ok = bool(payload.get("ok"))
+                arrow = "🟢" if ok else "🔴"
+                txt = (
+                    f"{arrow} <b>Sniper {action}</b>"
+                    f"{f' ({trigger})' if trigger else ''}\n"
+                    f"Token: `{mint[:14]}...`"
+                )
+                if not ok and payload.get("error"):
+                    txt += f"\n<code>{html_esc(payload['error'])}</code>"
+                await app.bot.send_message(chat_id, txt, parse_mode="HTML")
         except Exception as exc:
             logger.exception("notify failed: %s", exc)
 
@@ -1093,6 +1132,81 @@ class BotApp:
             self.store.set_position_state(position_address, st)
         except Exception as exc:  # noqa: BLE001
             logger.warning("mark_user_closed failed for %s: %s", position_address, exc)
+
+    async def _sniper_buy(self, query, mint: str) -> None:
+        """Manually buy a freshly-detected snipe token (from the Buy button)."""
+        if self.settings.auto_zap_dry_run:
+            await self._emit(
+                query,
+                "🛟 Dry-run: no transaction sent. Set AUTO_ZAP_DRY_RUN=false for live sniping.",
+                self._back_keyboard(),
+            )
+            return
+        amount_sol = float(self.settings.sniper_buy_sol or 0.2)
+        prog = await query.message.edit_text(
+            f"🎯 Sniping {amount_sol:.2f} SOL into `{mint[:14]}...`…\n{progress_bar(4)}",
+            parse_mode="HTML",
+        )
+
+        async def on_progress(pct: int, label: str) -> None:
+            try:
+                await prog.edit_text(
+                    f"🎯 Sniping {amount_sol:.2f} SOL into `{mint[:14]}...`…\n"
+                    f"{progress_bar(pct)} <i>{label}</i>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        try:
+            res = await self.executor.sniper_buy(
+                mint, amount_sol, on_progress=on_progress
+            )
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "error": str(exc)}
+        if res.get("ok"):
+            text = (
+                f"🎯 Sniping {amount_sol:.2f} SOL into `{mint[:14]}...`…\n"
+                f"{progress_bar(100)}\n\n✅ <b>Buy executed</b> — `{mint}`"
+            )
+            kb = InlineKeyboardMarkup(
+                [[_btn("🔴 Sell now", f"snipsell:{mint}")], [_btn("🔙 Back", "nav:home")]]
+            )
+        else:
+            text = (
+                f"🎯 Sniping {amount_sol:.2f} SOL into `{mint[:14]}...`…\n"
+                f"{progress_bar(100)}\n\n❌ <b>Buy failed</b>:\n"
+                f"<code>{html_esc(res.get('error') or 'unknown')}</code>"
+            )
+            kb = self._back_keyboard()
+        await prog.edit_text(text, parse_mode="HTML", reply_markup=kb)
+
+    async def _sniper_sell(self, query, mint: str) -> None:
+        if self.settings.auto_zap_dry_run:
+            await self._emit(
+                query,
+                "🛟 Dry-run: no transaction sent. Set AUTO_ZAP_DRY_RUN=false for live sniping.",
+                self._back_keyboard(),
+            )
+            return
+        prog = await query.message.edit_text(
+            f"🔴 Selling `{mint[:14]}...`…\n{progress_bar(4)}", parse_mode="HTML"
+        )
+        try:
+            res = await self.executor.sniper_sell(mint)
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "error": str(exc)}
+        if res.get("ok"):
+            text = f"🌴 Selling `{mint[:14]}...`…\n{progress_bar(100)}\n\n✅ <b>Sold to SOL</b>"
+        else:
+            text = (
+                f"🌴 Selling `{mint[:14]}...`…\n{progress_bar(100)}\n\n"
+                f"❌ <b>Sell failed</b>:\n"
+                f"<code>{html_esc(res.get('error') or 'unknown')}</code>"
+            )
+        await prog.edit_text(
+            text, parse_mode="HTML", reply_markup=self._back_keyboard()
+        )
 
     def _controls_text(self, pos, st: dict) -> str:
         tp, sl = st.get(TP_KEY), st.get(SL_KEY)
@@ -2264,6 +2378,14 @@ class BotApp:
         if data.startswith("off:"):
             _, addr, side = data.split(":", 2)
             await self._turn_off(query, addr, side)
+            return
+        if data.startswith("snipbuy:"):
+            mint = data.split(":", 1)[1]
+            await self._sniper_buy(query, mint)
+            return
+        if data.startswith("snipsell:"):
+            mint = data.split(":", 1)[1]
+            await self._sniper_sell(query, mint)
             return
         if data.startswith("zapout:"):
             addr = data.split(":", 1)[1]
