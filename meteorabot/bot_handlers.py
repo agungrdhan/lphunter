@@ -189,7 +189,7 @@ class BotApp:
                 [_btn("🏆 Best Pools", "nav:best"), _btn("🧪 Fresh Pools", "nav:fresh")],
                 [_btn("📊 Positions", "nav:positions"), _btn("📅 PNL", "nav:pnl")],
                 [_btn("🤖 Auto-Farm", "nav:autofarm"), _btn("📋 Status", "nav:status")],
-                [_btn("⚙️ Settings", "nav:settings")],
+                [_btn("🎯 Sniper", "nav:sniper"), _btn("⚙️ Settings", "nav:settings")],
             ]
         )
 
@@ -683,7 +683,8 @@ class BotApp:
                 )
             elif event == "sniper_new_buy":
                 mint = payload.get("mint", "")
-                amount_sol = float(self.settings.sniper_buy_sol or 0)
+                cfg = await self._sniper_config()
+                amount_sol = float(cfg.get("buy_sol") or 0)
                 lines = [
                     html_bold("🎯 SNIPER — New Buy detected"),
                     f"Token: `{mint}`",
@@ -1142,7 +1143,8 @@ class BotApp:
                 self._back_keyboard(),
             )
             return
-        amount_sol = float(self.settings.sniper_buy_sol or 0.2)
+        cfg = await self._sniper_config()
+        amount_sol = float(cfg.get("buy_sol") or 0.2)
         prog = await query.message.edit_text(
             f"🎯 Sniping {amount_sol:.2f} SOL into `{mint[:14]}...`…\n{progress_bar(4)}",
             parse_mode="HTML",
@@ -1354,6 +1356,9 @@ class BotApp:
             return
         if action == "autofarm":
             await self._autofarm_menu(query)
+            return
+        if action == "sniper":
+            await self._sniper_menu(query)
             return
         if action == "pnl":
             await self._pnl_menu(query)
@@ -1820,6 +1825,91 @@ class BotApp:
         )
         await self._emit(target, text, self._autofarm_keyboard(cfg), parse_mode="HTML")
 
+    async def _sniper_config(self) -> dict:
+        from .sniper import SNIPER_DEFAULTS
+
+        if getattr(self, "sniper", None) is not None:
+            return self.sniper.config()
+        cfg = self.store.get("sniper_config") or {}
+        return {**SNIPER_DEFAULTS, **cfg}
+
+    async def _sniper_save(self, cfg: dict) -> None:
+        if getattr(self, "sniper", None) is not None:
+            self.sniper.save_config(cfg)
+        else:
+            from .sniper import SNIPER_DEFAULTS
+
+            self.store.set("sniper_config", {**SNIPER_DEFAULTS, **cfg})
+
+    def _sniper_text(self, cfg: dict) -> str:
+        mode_lbl = "AUTO" if (cfg.get("mode") or "manual") == "auto" else "MANUAL"
+        held = self.store.get("sniper_positions") or {}
+        n_open = sum(1 for v in held.values() if not v.get("sold"))
+        return "\n".join(
+            [
+                "🎯 <b>Sniper</b> — watches the target wallet for new buys.",
+                f"Mode: <b>{mode_lbl}</b>",
+                f"💵 Buy: {cfg.get('buy_sol'):g} SOL  ·  ⏱ Hold: {cfg.get('hold_sec')}s",
+                f"🎯 TP +{cfg.get('tp_pct'):g}% · SL −{cfg.get('sl_pct'):g}%",
+                f"📦 Open snipe positions: <b>{n_open}</b>",
+                "",
+                "Tap to adjust:",
+            ]
+        )
+
+    def _sniper_keyboard(self, cfg: dict) -> InlineKeyboardMarkup:
+        mode = (cfg.get("mode") or "manual").lower()
+
+        def mode_btn(label: str, key: str):
+            mark = "✅" if mode == key else ""
+            return _btn(f"{mark} {label}", f"snip:mode:{key}")
+
+        def buy_btn(label: str, val: float):
+            mark = "✅" if float(cfg.get("buy_sol", 0.2)) == val else ""
+            return _btn(f"{mark}{label}", f"snip:buy:{val}")
+
+        def hold_btn(val: int):
+            mark = "✅" if int(cfg.get("hold_sec", 7)) == val else ""
+            return _btn(f"{mark}{val}s", f"snip:hold:{val}")
+
+        tp = float(cfg.get("tp_pct", 15.0))
+        sl = float(cfg.get("sl_pct", 10.0))
+        rows = [
+            [mode_btn("Manual", "manual"), mode_btn("Auto", "auto")],
+            [buy_btn("0.1", 0.1), buy_btn("0.2", 0.2), buy_btn("0.5", 0.5), buy_btn("1.0", 1.0)],
+            [hold_btn(5), hold_btn(7), hold_btn(15), hold_btn(30)],
+            [_btn(f"🎯 TP {tp:g}% / SL {sl:g}%", "snip:tpsl")],
+            [_btn("🔙 Back", "nav:home")],
+        ]
+        return InlineKeyboardMarkup(rows)
+
+    async def _sniper_menu(self, query) -> None:
+        cfg = await self._sniper_config()
+        await self._emit(query, self._sniper_text(cfg), self._sniper_keyboard(cfg), parse_mode="HTML")
+
+    async def _sniper_set(self, query, field: str, value) -> None:
+        cfg = await self._sniper_config()
+        cfg[field] = value
+        await self._sniper_save(cfg)
+        await self._sniper_menu(query)
+
+    async def _sniper_toggle_tpsl(self, query) -> None:
+        cfg = await self._sniper_config()
+        tp = float(cfg.get("tp_pct") or 0)
+        sl = float(cfg.get("sl_pct") or 0)
+        # Cycle a preset TP/SL pair.
+        pairs = [(10, 5), (15, 10), (20, 15)]
+        i = 0
+        for idx, (t, s) in enumerate(pairs):
+            if abs(tp - t) < 0.01 and abs(sl - s) < 0.01:
+                i = idx
+                break
+        t_next, s_next = pairs[(i + 1) % len(pairs)]
+        cfg["tp_pct"] = t_next
+        cfg["sl_pct"] = s_next
+        await self._sniper_save(cfg)
+        await self._sniper_menu(query)
+
     async def _af_update(self, query, updater, label: str = "") -> None:
         cfg = await self._autofarm_config()
         result = updater(cfg)
@@ -1934,6 +2024,16 @@ class BotApp:
         if not self._is_allowed(update, context):
             return
         await update.message.reply_text(HOME_TEXT, reply_markup=self._home_keyboard())
+
+    async def cmd_sniper(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update, context):
+            return
+        cfg = await self._sniper_config()
+        await update.message.reply_text(
+            self._sniper_text(cfg),
+            reply_markup=self._sniper_keyboard(cfg),
+            parse_mode="HTML",
+        )
 
     async def cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update, context):
@@ -2379,6 +2479,18 @@ class BotApp:
             _, addr, side = data.split(":", 2)
             await self._turn_off(query, addr, side)
             return
+        if data.startswith("snip:mode:"):
+            await self._sniper_set(query, "mode", data.split(":", 2)[2])
+            return
+        if data.startswith("snip:buy:"):
+            await self._sniper_set(query, "buy_sol", float(data.split(":", 2)[2]))
+            return
+        if data.startswith("snip:hold:"):
+            await self._sniper_set(query, "hold_sec", int(data.split(":", 2)[2]))
+            return
+        if data == "snip:tpsl":
+            await self._sniper_toggle_tpsl(query)
+            return
         if data.startswith("snipbuy:"):
             mint = data.split(":", 1)[1]
             await self._sniper_buy(query, mint)
@@ -2444,6 +2556,7 @@ class BotApp:
         app.add_handler(CommandHandler("best", self.cmd_best))
         app.add_handler(CommandHandler("fresh", self.cmd_fresh))
         app.add_handler(CommandHandler("autofarm", self.cmd_autofarm))
+        app.add_handler(CommandHandler("sniper", self.cmd_sniper))
         app.add_handler(CommandHandler("pnl", self.cmd_pnl))
         app.add_handler(CommandHandler("positions", self.cmd_positions))
         app.add_handler(CommandHandler("status", self.cmd_status))

@@ -46,6 +46,15 @@ MEME_DEX_PROGRAMS = {
 }
 
 SNIPER_HOLD_KEY = "sniper_positions"
+SNIPER_CFG_KEY = "sniper_config"
+
+SNIPER_DEFAULTS = {
+    "mode": "manual",
+    "buy_sol": 0.2,
+    "hold_sec": 7,
+    "tp_pct": 15.0,
+    "sl_pct": 10.0,
+}
 
 
 class ZapOutExecutorLike:
@@ -81,11 +90,21 @@ class CreatorSniper:
     async def aclose(self) -> None:
         pass
 
+    def config(self) -> dict:
+        return {
+            **SNIPER_DEFAULTS,
+            **(self.store.get(SNIPER_CFG_KEY) or {}),
+        }
+
+    def save_config(self, cfg: dict) -> None:
+        merged = {**SNIPER_DEFAULTS, **cfg}
+        self.store.set(SNIPER_CFG_KEY, merged)
+
     def _enabled(self) -> bool:
         return bool(self.settings.sniper_enabled and self.settings.sniper_target_wallet)
 
     def _mode(self) -> str:
-        return (self.settings.sniper_mode or "manual").lower()
+        return (self.config().get("mode") or "manual").lower()
 
     async def run_forever(self) -> None:
         poll = max(1, self.settings.sniper_poll_sec)
@@ -196,7 +215,7 @@ class CreatorSniper:
     async def _auto_buy(self, mint: str, decoded: dict) -> None:
         if self.executor is None:
             return
-        amount_sol = float(self.settings.sniper_buy_sol or 0.2)
+        amount_sol = float(self.config().get("buy_sol") or 0.2)
         if amount_sol <= 0:
             return
         try:
@@ -212,6 +231,7 @@ class CreatorSniper:
         self._held[mint] = {
             "mint": mint,
             "buy_ts": time.time(),
+            "buy_price": decoded.get("price"),
             "ok": bool(res.get("ok")),
             "error": res.get("error"),
         }
@@ -230,7 +250,7 @@ class CreatorSniper:
                 del self._held[mint]
                 continue
             elapsed = time.time() - float(rec.get("buy_ts", 0))
-            hold = max(0, int(self.settings.sniper_hold_sec or 7))
+            hold = max(0, int(self.config().get("hold_sec") or 7))
             if elapsed >= hold:
                 await self._sell(mint, rec, "hold")
             else:
@@ -239,8 +259,9 @@ class CreatorSniper:
                     price_at = float(rec.get("buy_price") or 0)
                     if price_at > 0:
                         pct = (cur - price_at) / price_at * 100.0
-                        tp = self.settings.sniper_tp_pct
-                        sl = self.settings.sniper_sl_pct
+                        cfg = self.config()
+                        tp = float(cfg.get("tp_pct") or 0)
+                        sl = float(cfg.get("sl_pct") or 0)
                         if tp and pct >= tp:
                             await self._sell(mint, rec, "tp")
                         elif sl and pct <= sl:

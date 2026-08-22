@@ -91,8 +91,9 @@ def test_classify_already_seen_mint_ignored(tmp_path):
 
 
 async def test_auto_buy_invokes_executor(tmp_path, monkeypatch):
-    s = make_settings(tmp_path, sniper_mode="auto")
+    s = make_settings(tmp_path)
     store = Store(tmp_path / "state.json")
+    store.set("sniper_config", {"mode": "auto", "buy_sol": 0.2, "hold_sec": 7, "tp_pct": 15.0, "sl_pct": 10.0})
     calls = {"buy": 0, "sell": 0}
 
     class Ex:
@@ -119,8 +120,9 @@ async def test_auto_buy_invokes_executor(tmp_path, monkeypatch):
 
 async def test_hold_sell_after_time(tmp_path):
     """After the hold window, auto-mode sells the snipe position."""
-    s = make_settings(tmp_path, sniper_mode="auto", sniper_hold_sec=0, sniper_sl_pct=0, sniper_tp_pct=0)
+    s = make_settings(tmp_path)
     store = Store(tmp_path / "state.json")
+    store.set("sniper_config", {"mode": "auto", "buy_sol": 0.2, "hold_sec": 0, "tp_pct": 0, "sl_pct": 0})
     calls = {"sell": 0}
 
     class Ex:
