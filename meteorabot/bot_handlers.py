@@ -89,6 +89,16 @@ def _btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text, callback_data=data)
 
 
+def _url_btn(text: str, url: str) -> InlineKeyboardButton:
+    """A clickable button that opens an external URL (works on mobile + desktop)."""
+    return InlineKeyboardButton(text, url=url)
+
+
+def _meteora_pool_url(pool_address: str) -> str:
+    """Deep-link into the Meteora DLMM app for a given pool."""
+    return f"https://app.meteora.ag/pools/{pool_address}"
+
+
 def vol_tag(v: float) -> str:
     if v >= 20:
         return f"🚀 {v:.1f}%"
@@ -2060,6 +2070,7 @@ class BotApp:
             addr = res.get("position")
             kb = InlineKeyboardMarkup(
                 [
+                    [_url_btn("🔗 Check position in Meteora", _meteora_pool_url(data["pool"]))],
                     [_btn("Set TP", f"tpsl:{addr}:tp"), _btn("Set SL", f"tpsl:{addr}:sl")],
                     [_btn("Set SL (Price)", f"tpsl:{addr}:slp"), _btn("🔁 Auto Rebalance", f"rebal:{addr}")],
                     [_btn("⚙️ All Controls", f"ctrls:{addr}")],
