@@ -94,13 +94,14 @@ def _url_btn(text: str, url: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text, url=url)
 
 
-def _meteora_pool_url(pool_address: str) -> str:
-    """Deep-link into the Meteora DLMM app for a given pool.
+def _meteora_position_url(position_address: str) -> str:
+    """Deep-link into the Meteora DLMM app for a specific position.
 
-    Uses the /dlmm/ route — /pools/ is the DAMM V1 app and would redirect to the
-    wrong page when opened from a mobile in-app browser.
+    The DLMM route segment is the POSITION address (not the pool), and the
+    referrer=portfolio param keeps the app on the portfolio context. This is the
+    URL Meteora itself uses when you open a position from the portfolio page.
     """
-    return f"https://app.meteora.ag/dlmm/{pool_address}"
+    return f"https://app.meteora.ag/dlmm/{position_address}?referrer=portfolio"
 
 
 def vol_tag(v: float) -> str:
@@ -2074,7 +2075,7 @@ class BotApp:
             addr = res.get("position")
             kb = InlineKeyboardMarkup(
                 [
-                    [_url_btn("🔗 Check position in Meteora", _meteora_pool_url(data["pool"]))],
+                    [_url_btn("🔗 Check position in Meteora", _meteora_position_url(addr))],
                     [_btn("Set TP", f"tpsl:{addr}:tp"), _btn("Set SL", f"tpsl:{addr}:sl")],
                     [_btn("Set SL (Price)", f"tpsl:{addr}:slp"), _btn("🔁 Auto Rebalance", f"rebal:{addr}")],
                     [_btn("⚙️ All Controls", f"ctrls:{addr}")],
