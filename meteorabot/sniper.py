@@ -123,7 +123,7 @@ class CreatorSniper:
     async def _poll_once(self) -> None:
         target = self.settings.sniper_target_wallet
         async with AsyncClient(self.settings.solana_rpc_url) as client:
-            sigs = await self._recent_signatures(client, target)
+            sigs = await self._recent_signatures(client)
         if not sigs:
             return
         latest = sigs[0]
@@ -153,9 +153,13 @@ class CreatorSniper:
             limit=limit,
             commitment="confirmed",
         )
-        return [s.signature for s in (resp.value or [])]
+        return [str(s.signature) for s in (resp.value or [])]
 
-    async def _handle_signature(self, sig: str) -> None:
+    async def _handle_signature(self, sig) -> None:
+        from solders.signature import Signature
+
+        if isinstance(sig, str):
+            sig = Signature.from_string(sig)
         async with AsyncClient(self.settings.solana_rpc_url) as client:
             tx = await client.get_transaction(
                 sig,
