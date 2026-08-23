@@ -146,6 +146,12 @@ class Settings:
     feeds_vol_min: float = field(
         default_factory=lambda: float(os.getenv("FEEDS_VOL_MIN", "2.5"))
     )
+    sl_confirm_scans: int = field(
+        default_factory=lambda: int(os.getenv("SL_CONFIRM_SCANS", "3"))
+    )
+    sl_confirm_window_sec: int = field(
+        default_factory=lambda: int(os.getenv("SL_CONFIRM_WINDOW_SEC", "45"))
+    )
     discovery_enabled: bool = field(
         default_factory=lambda: os.getenv("DISCOVERY_ENABLED", "true").lower()
         == "true"

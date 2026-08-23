@@ -26,6 +26,9 @@ ARMED_AT_KEY = "armed_at"
 OOR_SINCE_KEY = "oor_since"
 REBAL_FIRED_AT_KEY = "rebal_fired_at"
 USER_CLOSED_KEY = "user_closed"
+PENDING_SL_KEY = "pending_sl_cnt"
+PENDING_SL_AT_KEY = "pending_sl_at"
+SL_CONFIRM_WINDOW = "sl_confirm_window"
 SETTLE_SEC = 90  # wait for the data API PnL/PnL-to-settle before trusting TP/SL/Rebalance
 
 
@@ -341,42 +344,51 @@ class Monitor:
             self.store.set(PENDING_KEY, pend)
 
     async def _fast_price_pass(self) -> None:
-        """Real-time on-chain price check (~every few sec) for armed positions."""
+        """Real-time on-chain price check (~every few sec) for armed positions.
+
+        Runs on a fast cadence so PnL-based TP/SL get confirmed quickly: we fetch
+        the fresh API positions once per pass and evaluate each armed position
+        through `_check_pos`, whose SL confirmation counter then sees consecutive
+        readings ~3s apart (instead of every 5-minute scan). Rebalance is handled
+        directly off the live on-chain price to dodge the stale-PnL guard.
+        """
         last = getattr(self, "_last_positions", []) or []
         armed = [p for p in last if self._armed(p)]
         if not armed:
             return
 
         fired = False
+        # Throttle the API-backed PnL confirmation so we don't hammer the data
+        # API every fast tick; only run it every N passes (~15s). The pure
+        # price-based rebalance trigger stays on every tick.
+        tick = getattr(self, "_fast_tick", 0) + 1
+        self._fast_tick = tick
+        do_pnl_check = (tick % 5 == 0) or any(
+            self._active_state(p).get(SL_KEY) is not None
+            or self._active_state(p).get(TP_KEY) is not None
+            or self._active_state(p).get(SL_EDGE_KEY) is not None
+            for p in armed
+        )
         try:
             client = self._rpc_client()
+            fresh_positions = None
             for p in armed:
                 live = await self._live_pool_price(client, p)
-                if live is None:
-                    continue
                 st = self._active_state(p)
                 used = st.get(USED_KEY) or {}
-                hit = False
-                if st.get(SL_EDGE_KEY) is not None and not used.get("slp"):
-                    edge = float(st[SL_EDGE_KEY])
-                    if p.min_price > 0 and live < p.min_price * (1 - edge / 100.0):
-                        hit = True
-                elif st.get(REBALANCE_KEY) and self._rebalance_ready(st):
-                    if p.max_price > 0 and live > p.max_price * (
+                # Price-based rebalance: validated with the live on-chain price,
+                # run directly (the fast path also needs to avoid the stale-PnL
+                # guard for a freshly-opened position).
+                if st.get(REBALANCE_KEY) and self._rebalance_ready(st):
+                    if live is not None and p.max_price > 0 and live > p.max_price * (
                         1 + self.settings.rebalance_up_pct / 100.0
                     ):
-                        hit = True
-                if hit:
-                    # Trigger was validated with the LIVE on-chain price. Run the
-                    # rebalance directly — do NOT re-route through _check_pos, whose
-                    # data-API PnL/settle guards would skip a freshly-opened
-                    # position that still reports 100% PnL.
-                    if st.get(REBALANCE_KEY) and self._rebalance_ready(st):
-                        positions, _, _ = await self.api.all_open_positions(
-                            self.settings.wallet_address
-                        )
+                        if fresh_positions is None:
+                            fresh_positions, _, _ = await self.api.all_open_positions(
+                                self.settings.wallet_address
+                            )
                         fresh = next(
-                            (q for q in positions if q.position_address == p.position_address),
+                            (q for q in fresh_positions if q.position_address == p.position_address),
                             None,
                         )
                         if fresh is not None:
@@ -384,6 +396,26 @@ class Monitor:
                             if f is not None:
                                 fresh.pool_active_price = f
                             await self._check_pos(fresh, skip_guards=True)
+                        fired = True
+                        break
+                # PnL-based TP/SL (+ price-SL): evaluate on a throttled cadence so
+                # the SL confirmation counter sees consecutive readings within the
+                # confirmation window without hammering the API every tick.
+                if do_pnl_check and (
+                    st.get(SL_KEY) is not None or st.get(TP_KEY) is not None
+                    or st.get(SL_EDGE_KEY) is not None
+                ):
+                    if fresh_positions is None:
+                        fresh_positions, _, _ = await self.api.all_open_positions(
+                            self.settings.wallet_address
+                        )
+                    fresh = next(
+                        (q for q in fresh_positions if q.position_address == p.position_address),
+                        None,
+                    )
+                    if fresh is not None and live is not None:
+                        fresh.pool_active_price = live
+                        await self._check_pos(fresh)
                     fired = True
                     break
         except Exception as exc:  # noqa: BLE001
@@ -534,7 +566,35 @@ class Monitor:
                 reason, used_key, triggered = "TP", TP_KEY, True
         if not triggered and sl is not None and not used.get(SL_KEY):
             if pnl_pct <= -sl:
-                reason, used_key, triggered = "SL", SL_KEY, True
+                # Wick/volatility guard: confirm the SL reading across several
+                # consecutive scans within a short window before acting. A single
+                # momentary -16% PnL wick (then a fast rebound) must not zap a
+                # healthy position — the Dinger false-SL regression.
+                confirm = max(1, int(self.settings.sl_confirm_scans or 1))
+                win = max(0, int(self.settings.sl_confirm_window_sec or 0))
+                now = time.time()
+                cnt = int(st.get(PENDING_SL_KEY) or 0)
+                first_at = float(st.get(PENDING_SL_AT_KEY) or now)
+                if win > 0 and now - first_at > win:
+                    cnt, first_at = 0, now  # stale window -> reset
+                if cnt + 1 >= confirm:
+                    reason, used_key, triggered = "SL", SL_KEY, True
+                else:
+                    self.store.set_position_state(
+                        pos.position_address,
+                        {
+                            **st,
+                            PENDING_SL_KEY: cnt + 1,
+                            PENDING_SL_AT_KEY: first_at,
+                        },
+                    )
+            else:
+                # PnL recovered above the SL threshold -> reset any pending count.
+                if st.get(PENDING_SL_KEY):
+                    self.store.set_position_state(
+                        pos.position_address,
+                        {**st, PENDING_SL_KEY: 0, PENDING_SL_AT_KEY: 0},
+                    )
         if not triggered and sl_edge is not None and not used.get("slp"):
             if (
                 pos.min_price > 0

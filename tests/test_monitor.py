@@ -97,10 +97,59 @@ async def test_sl_trigger_on_pnl(tmp_path):
         events.append((event, payload))
 
     api = FakeAPI([make_position(pnl_pct=-6.0)])
-    monitor = Monitor(api, store, make_settings(tmp_path), notify)
+    monitor = Monitor(api, store, make_settings(tmp_path, sl_confirm_scans=1), notify)
     await monitor.scan_once()
     hits = [p for e, p in events if e == "zap"]
     assert hits and hits[0]["reason"] == "SL"
+
+
+async def test_sl_wick_guard_requires_confirmation(tmp_path):
+    """A single -SL% PnL reading must NOT zap the position; it must wait for the
+    configured number of consecutive confirmations (the Dinger false-SL wick)."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    store.set_position_state("p1", {TP_KEY: 10, SL_KEY: 5})
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    # require 2 consecutive confirmations; first scan hits SL but must not fire
+    settings = make_settings(tmp_path, sl_confirm_scans=2, sl_confirm_window_sec=60)
+    api = FakeAPI([make_position(pnl_pct=-8.0)])
+    monitor = Monitor(api, store, settings, notify)
+    await monitor.scan_once()
+    assert not [p for e, p in events if e == "zap"], "must not fire on first reading"
+
+    # second scan: still below SL -> counter reaches 2 -> fires
+    await monitor.scan_once()
+    hits = [p for e, p in events if e == "zap"]
+    assert hits and hits[0]["reason"] == "SL"
+
+
+async def test_sl_wick_guard_resets_on_recovery(tmp_path):
+    """If PnL recovers above the SL level, the pending confirm counter resets."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    store.set_position_state("p1", {TP_KEY: 10, SL_KEY: 5})
+    events = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    settings = make_settings(tmp_path, sl_confirm_scans=2, sl_confirm_window_sec=60)
+    # scan 1: hits SL (counter -> 1)
+    api = FakeAPI([make_position(pnl_pct=-8.0)])
+    monitor = Monitor(api, store, settings, notify)
+    await monitor.scan_once()
+    assert not [p for e, p in events if e == "zap"]
+
+    # scan 2: PnL recovered -> resets counter, no fire
+    api._positions = [make_position(pnl_pct=2.0)]
+    await monitor.scan_once()
+    assert not [p for e, p in events if e == "zap"], "recovery must reset the counter"
 
 
 async def test_no_duplicate_trigger(tmp_path):
@@ -425,7 +474,7 @@ async def test_sl_fires_after_settle_window(tmp_path):
     async def notify(monitor, event, payload):
         events.append((event, payload))
 
-    settings = make_settings(tmp_path, auto_zap_dry_run=False)
+    settings = make_settings(tmp_path, auto_zap_dry_run=False, sl_confirm_scans=1)
     ex = FakeExecutor()
     api = FakeAPI([make_position(pnl_pct=-8.0)])
     monitor = Monitor(api, store, settings, notify, zap_executor=ex)

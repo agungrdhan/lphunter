@@ -136,3 +136,8 @@ validate at startup.
   DEX program ID. Note: the RPC `get_transaction` jsonParsed shape nests the status meta at
   `value.transaction.meta` (not `value.meta`). Jupiter swaps reuse `_jup_swap`. Auto mode is
   gated by the same dry-run flag as zap-out.
+- False SL on a momentary PnL wick (Dinger/SOL): the data-API `pnlPctChange` spiked to -16% on a
+  volatile wick and the bot zapped a healthy position that rebounded +49% within 5 minutes.
+  Guard-rail: SL now requires N consecutive confirmations (SL_CONFIRM_SCANS) within a short
+  window (SL_CONFIRM_WINDOW_SEC); a recovery resets the counter. The fast price pass also
+  evaluates PnL-based SL/TP on a throttled cadence so confirmation is quick, not every-5-min.
