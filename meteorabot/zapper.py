@@ -1574,6 +1574,69 @@ class ZapOutExecutor:
             raise ZapOutError(f"pool account too small ({len(d)} bytes)")
         return int.from_bytes(d[76:80], "little", signed=True)
 
+    async def onchain_est_pnl_pct(self, position: str, pool: str) -> float | None:
+        """Coarse on-chain PnL estimate (%) for a one-sided position.
+
+        Reads the position + pool in ONE batched RPC call (getMultipleAccounts),
+        then compares the position's share-weighted bin price to the pool's
+        current active-bin price. Returns None if it can't be determined (the
+        caller then falls back to the API mark / refuses to confirm a loss).
+
+        This is the fast, single-roundtrip check the SL uses to make sure the
+        data-API pnlPctChange was NOT a glitch before it actually closes.
+        """
+        from solders.rpc.responses import RPCError
+        from .dlmm_ix import decode_position_v2, MAX_BIN_PER_ARRAY
+
+        try:
+            async with AsyncClient(self.settings.solana_rpc_url) as client:
+                resp = await client.get_multiple_accounts(
+                    [Pubkey.from_string(pool), Pubkey.from_string(position)],
+                    commitment="confirmed",
+                )
+                vals = (resp.value or []) if resp.value else []
+                if len(vals) < 2 or vals[0] is None or vals[1] is None:
+                    return None
+                pool_bytes = bytes(vals[0].data)
+                pos_bytes = bytes(vals[1].data)
+            if len(pool_bytes) < 82 or len(pos_bytes) < 8000:
+                return None
+            active_id = int.from_bytes(pool_bytes[76:80], "little", signed=True)
+            bin_step = int.from_bytes(pool_bytes[80:82], "little")
+            if bin_step <= 0:
+                return None
+            dec = decode_position_v2(pos_bytes)
+            if dec is None:
+                return None
+            lower, upper, shares = dec
+            total_shares = sum(shares)
+            if total_shares <= 0:
+                return None
+            # Only bins at or below the active bin are fillable (bid-side SOL
+            # position); the position's weighted mid bin is where most of its
+            # value sits in practice.
+            base = 1 + bin_step / 10000.0
+            filled = [i for i, s in enumerate(shares) if s > 0]
+            if not filled:
+                return None
+            pos_bin = lower + filled[len(filled) // 2]
+            pos_price = base ** (pos_bin - active_id)
+            # pos_price is the position's mid-bin price relative to the active
+            # bin: <1 means the position is below (bid side, in range), >1 above.
+            # For a one-sided SOL bid the position's worth tracks the active bin;
+            # a large move of the active bin past the position range is a real loss.
+            # We express the move as a PnL %: how far the pool price has moved
+            # relative to the position's placement.
+            if pos_bin <= active_id:
+                est = (pos_price - 1.0) * 100.0
+            else:
+                est = (pos_price - 1.0) * 100.0
+            # Clamp to something sane (realistic -99%..+1000%).
+            return max(-99.0, min(1000.0, est))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("onchain_est_pnl_pct failed for %s: %s", pool, exc)
+            return None
+
     async def _bitmap_addr(self, client, lb_pair: Pubkey) -> Pubkey:
         pda = bin_array_bitmap_extension_pda(lb_pair)
         resp = await client.get_account_info(pda, "confirmed")

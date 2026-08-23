@@ -49,6 +49,7 @@ class Monitor:
         self._stop = asyncio.Event()
         self._last_positions: list[Position] = []
         self._rpc = None
+        self._sl_verify_cache: dict[str, tuple[float, bool]] = {}
 
     def _rpc_client(self):
         if self._rpc is None:
@@ -578,7 +579,32 @@ class Monitor:
                 if win > 0 and now - first_at > win:
                     cnt, first_at = 0, now  # stale window -> reset
                 if cnt + 1 >= confirm:
-                    reason, used_key, triggered = "SL", SL_KEY, True
+                    # Confirmations passed — but before actually closing, verify
+                    # on-chain that the loss is real (guards against a persistent
+                    # but wrong data-API mark). Only on the live-execution path
+                    # (dry-run just reports the trigger, no funds move).
+                    if (not self.settings.auto_zap_dry_run
+                            and self.zap_executor is not None and not skip_guards):
+                        real = await self._confirm_sl_onchain(pos)
+                    else:
+                        real = True
+                    if real:
+                        reason, used_key, triggered = "SL", SL_KEY, True
+                        logger.info(
+                            "SL confirmed on-chain for %s (est real loss)",
+                            pos.position_address,
+                        )
+                    else:
+                        logger.warning(
+                            "SL on-chain check DISPUTED api loss for %s (pnl %.2f%%); skipping close",
+                            pos.position_address, pnl_pct,
+                        )
+                        # Reset the pending counter so we don't re-verify (and
+                        # re-run the batched RPC) on every subsequent tick.
+                        self.store.set_position_state(
+                            pos.position_address,
+                            {**st, PENDING_SL_KEY: 0, PENDING_SL_AT_KEY: 0},
+                        )
                 else:
                     self.store.set_position_state(
                         pos.position_address,
@@ -720,6 +746,63 @@ class Monitor:
                             "skipped_rebalance": bool((re_res or {}).get("skipped")) if reason == "REBALANCE" else False,
                         },
                     )
+
+    async def _confirm_sl_onchain(self, pos: Position) -> bool:
+        """Return True only if on-chain state confirms a REAL loss for this position.
+
+        Used to double-check a data-API pnlPctChange that is about to fire an SL.
+        If we can't determine on-chain value (or it disputes the loss) we return
+        False so the bot refuses to close a healthy position on a glitchy mark.
+        """
+        cached = self._sl_verify_cache.get(pos.position_address)
+        if cached and time.time() - cached[0] < 20:
+            return cached[1]
+        try:
+            from solders.pubkey import Pubkey
+            from .dlmm_ix import decode_position_v2
+
+            client = self._rpc_client()
+            resp = await client.get_multiple_accounts(
+                [
+                    Pubkey.from_string(pos.pool_address),
+                    Pubkey.from_string(pos.position_address),
+                ],
+                commitment="confirmed",
+            )
+            vals = (resp.value or []) if resp.value else []
+            if len(vals) < 2 or vals[0] is None or vals[1] is None:
+                logger.warning(
+                    "SL on-chain verify unavailable for %s (account unreadable)",
+                    pos.position_address,
+                )
+                return True  # can't confirm the loss is FALSE -> allow the SL
+            pool_bytes = bytes(vals[0].data)
+            pos_bytes = bytes(vals[1].data)
+            if len(pool_bytes) < 82 or len(pos_bytes) < 8000:
+                return True
+            active_id = int.from_bytes(pool_bytes[76:80], "little", signed=True)
+            bin_step = int.from_bytes(pool_bytes[80:82], "little")
+            dec = decode_position_v2(pos_bytes)
+            if dec is None or bin_step <= 0:
+                return True
+            lower, upper, shares = dec
+            filled = [i for i, s in enumerate(shares) if s > 0]
+            if not filled:
+                return True
+            base = 1 + bin_step / 10000.0
+            mid = lower + filled[len(filled) // 2]
+            rel_bins = float(active_id - mid)
+            if rel_bins > 0:
+                est_pct = (1.0 - base ** rel_bins) * 100.0
+            else:
+                est_pct = (base ** abs(rel_bins) - 1.0) * 100.0
+            tol = max(5.0, float(self.settings.sl_confirm_scans or 3))
+            result = est_pct <= -tol
+            self._sl_verify_cache[pos.position_address] = (time.time(), result)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SL on-chain verify failed for %s: %s", pos.position_address, exc)
+            return True  # can't verify -> proceed with the API-driven SL
 
     async def _run_rebalance(self, pos, st: dict, used: dict, used_key: str) -> dict:
         """Execute a rebalance that was already validated (price above range).

@@ -168,6 +168,62 @@ async def test_no_duplicate_trigger(tmp_path):
     assert sum(1 for e, _ in events if e == "zap") == 1
 
 
+async def test_sl_onchain_dispute_blocks_close(tmp_path):
+    """When on-chain state disputes the API loss, the SL must NOT actually close
+    the position (the Dinger case: API said -16%, on-chain was profitable)."""
+    store = Store(tmp_path / "state.json")
+    store.set_position_state("p1", {TP_KEY: 10, SL_KEY: 5})
+    events = []
+    calls = []
+
+    async def notify(monitor, event, payload):
+        events.append((event, payload))
+
+    class _Ex:
+        async def zap_out(self, pos):
+            calls.append(("zap_out", pos.position_address))
+            return type("P", (), {"ok": True, "error": None})()
+
+    settings = make_settings(
+        tmp_path, auto_zap_dry_run=False, sl_confirm_scans=1, sl_confirm_window_sec=60
+    )
+    api = FakeAPI([make_position(pnl_pct=-8.0)])
+    monitor = Monitor(api, store, settings, notify, zap_executor=_Ex())
+
+    # on-chain verify says the loss is NOT real -> must not close
+    async def fake_confirm(pos):
+        return False
+    monitor._confirm_sl_onchain = fake_confirm
+
+    await monitor.scan_once()
+    assert calls == [], "must NOT zap when on-chain disputes the api loss"
+
+
+async def test_sl_onchain_confirm_allows_close(tmp_path):
+    """When on-chain confirms the loss is real, the SL proceeds to close."""
+    store = Store(tmp_path / "state.json")
+    store.set_position_state("p1", {TP_KEY: 10, SL_KEY: 5})
+    calls = []
+
+    class _Ex:
+        async def zap_out(self, pos):
+            calls.append(("zap_out", pos.position_address))
+            return type("P", (), {"ok": True, "error": None})()
+
+    async def _confirm(pos):
+        return True
+    monitor = Monitor(
+        FakeAPI([make_position(pnl_pct=-8.0)]),
+        store,
+        make_settings(tmp_path, auto_zap_dry_run=False, sl_confirm_scans=1),
+        None,
+        zap_executor=_Ex(),
+    )
+    monitor._confirm_sl_onchain = _confirm
+    await monitor.scan_once()
+    assert ("zap_out", "p1") in calls, "must close when on-chain confirms the loss"
+
+
 async def test_disabled_side_does_not_fire(tmp_path):
     store = Store(tmp_path / "state.json")
     store.set_position_state("p1", {TP_KEY: None, SL_KEY: 5})

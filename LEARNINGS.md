@@ -141,3 +141,7 @@ validate at startup.
   Guard-rail: SL now requires N consecutive confirmations (SL_CONFIRM_SCANS) within a short
   window (SL_CONFIRM_WINDOW_SEC); a recovery resets the counter. The fast price pass also
   evaluates PnL-based SL/TP on a throttled cadence so confirmation is quick, not every-5-min.
+  PLUS a final on-chain verification before closing: the monitor decodes the position + pool in
+  ONE batched RPC (getMultipleAccounts) and only fires the SL when the active-bin move genuinely
+  pits the position OTM; a disputed API mark refuses the close entirely (Dinger realized +18%
+  because the API loss was wrong — the on-chain value was profit all along).
