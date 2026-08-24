@@ -150,3 +150,11 @@ validate at startup.
   `open_position` already caps bins at 70 and now the retry loop also keeps `retry_bins <= 70`
   (refreshing the active bin is the real ZeroLiquidity fix), so one open always creates exactly
   ONE position.
+- REOPEN_DROPPED notification spam (BY6EndmC3d/HdVKGFUjok): a rebalance close+reopen that
+  eventually lands still got flagged repeatedly because (a) the reconciler's dedup only checked
+  already-stored findings, so 3 identical ledger records for one position produced 3 findings in
+  a single pass, and (b) Check 2 flagged a queued reopen as dropped even when a later deploy
+  record showed the pool reopened. Guard-rail: dedup within the batch (code+position+pool key),
+  and REOPEN_DROPPED only fires when no later reopen/deploy record exists for the pool. Also
+  record a `deploy` ledger entry when a queued reopen succeeds, and skip closed/user-closed
+  positions in the fast price pass (the close->reopen->re-trigger loop).

@@ -339,6 +339,20 @@ class Monitor:
                     del pend[addr]
                     changed = True
                     logger.info("queued auto-reopen succeeded for %s", addr)
+                    try:
+                        self.store.record_execution({
+                            "ts": int(time.time()),
+                            "type": "deploy",
+                            "reason": "reopen_drain",
+                            "position": (res.get("positions") or [res.get("position")] or [None])[0],
+                            "pool": rec.get("pool"),
+                            "ok": True,
+                            "amount_sol": rec.get("amount_sol"),
+                            "strategy": rec.get("strategy", "spot"),
+                            "bins": int(rec.get("bins", 50)),
+                        })
+                    except Exception:  # noqa: BLE001
+                        logger.exception("reopen drain ledger write failed")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("pending reopen retry for %s failed: %s", addr, exc)
         if changed:
@@ -354,7 +368,18 @@ class Monitor:
         directly off the live on-chain price to dodge the stale-PnL guard.
         """
         last = getattr(self, "_last_positions", []) or []
-        armed = [p for p in last if self._armed(p)]
+        # Skip positions that are closed or user-closed — they linger in
+        # _last_positions after a rebalance/manual close and must not re-fire
+        # (prevents the close->reopen->re-trigger loop seen on HdVKGFUjok).
+        armed = []
+        for p in last:
+            if getattr(p, "is_closed", False):
+                continue
+            st = self._active_state(p)
+            if st.get(USER_CLOSED_KEY):
+                continue
+            if self._armed(p):
+                armed.append(p)
         if not armed:
             return
 

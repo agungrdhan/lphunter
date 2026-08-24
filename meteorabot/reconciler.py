@@ -137,15 +137,29 @@ class Reconciler:
         pending_pools = {
             r.get("pool") for r in (pending or {}).values()
         }
+        # Pools that have a successful reopen/deploy record AFTER a close were NOT
+        # dropped — the reopen eventually landed, so don't flag them.
+        reopen_records = [
+            r for r in self._recent_ledger(3600 * 3)
+            if r.get("type") == "deploy" and r.get("ok") and r.get("pool")
+        ]
+        reopened_pools: dict[str, float] = {}
+        for r in reopen_records:
+            ts = int(r.get("ts") or 0)
+            if r["pool"] not in reopened_pools or ts > reopened_pools[r["pool"]]:
+                reopened_pools[r["pool"]] = ts
         for rec in self._recent_ledger(3600 * 3):
             if rec.get("type") == "rebalance":
                 if rec.get("queued_reopen") and rec.get("pool"):
-                    still_open_in_pool = rec["pool"] in open_pools
-                    if not still_open_in_pool and rec["pool"] not in pending_pools:
+                    pool = rec["pool"]
+                    still_open_in_pool = pool in open_pools
+                    later_reopen = reopened_pools.get(pool, 0) > int(rec.get("ts") or 0)
+                    if (not still_open_in_pool and pool not in pending_pools
+                            and not later_reopen):
                         findings.append(self._finding(
                             code="REOPEN_DROPPED",
                             severity="high",
-                            detail=f"rebalance closed {rec['position'][:10]} but pool {rec['pool'][:10]} has no open position and no pending reopen",
+                            detail=f"rebalance closed {rec['position'][:10]} but pool {pool[:10]} has no open position and no pending reopen",
                             rec=rec,
                         ))
         # --- Check 3: duplicate positions in one pool (should never happen) ---
@@ -159,8 +173,25 @@ class Reconciler:
                 ))
 
         if findings:
-            # Dedup: avoid re-flagging the same underlying issue every cycle.
-            new_findings = [f for f in findings if not self._already_reported(f)]
+            # Dedup: avoid re-flagging the same underlying issue every cycle AND
+            # within the same batch (multiple ledger records can produce several
+            # identical findings for one position in a single pass — the root
+            # cause of the repeated REOPEN_DROPPED notifications).
+            seen: set[tuple] = set()
+            new_findings: list[dict] = []
+            for f in findings:
+                rec = f.get("rec") or {}
+                key = (
+                    f.get("code"),
+                    (rec.get("position") or "")[:10],
+                    (rec.get("pool") or "")[:10],
+                )
+                if key in seen:
+                    continue
+                if self._already_reported(f):
+                    continue
+                seen.add(key)
+                new_findings.append(f)
             for f in new_findings:
                 self.store.add_finding(f)
             if new_findings and self.notify:
