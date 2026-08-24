@@ -503,14 +503,19 @@ class ZapOutExecutor:
         # SAFETY NET: once any chunk CONFIRMS on-chain, we keep it and stop — never
         # retry or report a plain failure (prevents duplicate positions).
         max_open_retries = 8
-        widen_step = 20
-        max_span = 200
         max_bin_slippage = 500
         last_open_err: Exception | None = None
         positions: list[str] = []
         for attempt in range(max_open_retries):
             opened_here: list[str] = []
-            retry_bins = min(bins + attempt * widen_step, max_span)
+            # A single DLMM position spans at most ~70 bins. NEVER widen the
+            # retry beyond 70, otherwise a single open would split into multiple
+            # positions (the LPC duplicate regression). On retry we still refresh
+            # the active bin (the real fix for ZeroLiquidity), but keep the range
+            # within one position. Initial range uses the requested `bins` (which
+            # is already capped at 70 by open_position); retries keep the same
+            # width so we never create a 2nd position.
+            retry_bins = min(70, max(2, int(bins)))
             try:
                 active_id = await self._pool_active_bin(client, lb_pair)
                 upper = active_id

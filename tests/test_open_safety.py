@@ -427,10 +427,10 @@ async def test_open_guard_reuses_existing_position(tmp_path, monkeypatch):
     assert res.get("position") == existing
 
 
-async def test_open_zeroliquidity_widens_range_then_succeeds(tmp_path, monkeypatch):
-    """Repeated ZeroLiquidity must WIDEN the deposit range on each retry (so a
-    fast-moving active bin stays inside the fillable bid-side range) instead of
-    giving up on the original narrow range — the root cause of recurring 3007."""
+async def test_open_zeroliquidity_retries_single_position(tmp_path, monkeypatch):
+    """Repeated ZeroLiquidity must retry by re-fetching the active bin WITHOUT
+    widening beyond 70 bins — a widened retry used to split one open into
+    multiple positions (the LPC duplicate regression)."""
     ex = ZapOutExecutor.__new__(ZapOutExecutor)
     ex.settings = make_settings(tmp_path)
     ex._api = None
@@ -475,10 +475,11 @@ async def test_open_zeroliquidity_widens_range_then_succeeds(tmp_path, monkeypat
         pool_address="ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
         amount_sol=0.1, strategy="bidask", bins=70,
     )
-    assert res.get("ok") is True, f"expected success after widening: {res}"
-    assert mins, "expected at least one add-liquidity build"
-    assert len(mins) >= 2, "expected a widened retry"
-    assert mins[1] < mins[0], "retry must widen the range below the active bin"
+    assert res.get("ok") is True, f"expected success after retry: {res}"
+    assert len(res.get("positions", [])) == 1, "must create exactly ONE position"
+    assert len(mins) >= 2, "expected a retry on ZeroLiquidity"
+    # Retry must NOT widen: same width (same min_bin_id when active unchanged).
+    assert mins[-1] == mins[0], "retry must keep a single-position width"
 
 
 async def test_open_bin_slippage_retried(tmp_path, monkeypatch):

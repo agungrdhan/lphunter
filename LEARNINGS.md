@@ -145,3 +145,8 @@ validate at startup.
   ONE batched RPC (getMultipleAccounts) and only fires the SL when the active-bin move genuinely
   pits the position OTM; a disputed API mark refuses the close entirely (Dinger realized +18%
   because the API loss was wrong — the on-chain value was profit all along).
+- Duplicate positions from a single open (LPC/SOL): the retry-widening loop grew the range beyond
+  70 bins (bins + attempt*20), splitting one open into multiple positions/chunks. Guard-rail:
+  `open_position` already caps bins at 70 and now the retry loop also keeps `retry_bins <= 70`
+  (refreshing the active bin is the real ZeroLiquidity fix), so one open always creates exactly
+  ONE position.
