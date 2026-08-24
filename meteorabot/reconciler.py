@@ -95,12 +95,13 @@ class Reconciler:
         open_addrs = {p.position_address for p in open_positions}
         states = self.store.positions_state()
 
-        # positions we recorded as having been closed (zap/TP/SL/rebalance) —
+        # positions we recorded as having been closed (zap/TP/SL/rebalance or the
+        # watcher's external-close when the user closed manually in Meteora) —
         # a deploy whose position we also closed later is expected to be gone
         closed_addrs = {
             r.get("position")
             for r in self._recent_ledger(3600 * 24)
-            if (r.get("type") in ("zap", "rebalance")) and r.get("position")
+            if (r.get("type") in ("zap", "rebalance", "close")) and r.get("position")
         }
 
         # --- Check 1: every recent ledger "deploy" should have produced an open, funded position ---

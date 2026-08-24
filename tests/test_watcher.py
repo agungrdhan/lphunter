@@ -108,3 +108,22 @@ async def test_reconciler_respects_engine_off(tmp_path):
     store.set("engine_enabled", False)
     r = Reconciler(make_settings(tmp_path), store, FakeAPI())
     assert r._store_engine_on() is False
+
+
+async def test_external_close_recorded_on_ghost_prune(tmp_path):
+    """A tracked position that vanished on-chain without a bot close (the user
+    closed it manually in Meteora) must be recorded as an external close so the
+    reconciler does NOT flag it as DEPLOY_MISSING."""
+    store = Store(Path(tmp_path) / "state.json")
+    store.set("positions", {"GHOSTPOS": {"tp": 2, "pool": "POOL1", "missing_since": 1000}})
+    api = FakeAPI(positions=[])  # nothing open on-chain
+    ex = FakeExecutor()
+    watcher = PositionWatcher(make_settings(tmp_path), store, api, ex)
+    await watcher.reconcile_live()
+    assert "GHOSTPOS" not in store.positions_state()
+    closes = [
+        r for r in store.exec_log()
+        if r.get("type") == "close" and r.get("reason") == "external"
+        and r.get("position") == "GHOSTPOS"
+    ]
+    assert closes, "expected an external-close ledger record for the manually-closed position"

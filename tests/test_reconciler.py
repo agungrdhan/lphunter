@@ -128,3 +128,27 @@ async def test_reopen_dropped_not_flagged_if_reopened_later(tmp_path):
     assert not [f for f in findings if f["code"] == "REOPEN_DROPPED"], (
         "must not flag a reopen that later landed"
     )
+
+
+async def test_external_close_not_flagged_deploy_missing(tmp_path):
+    """A deploy whose position the USER closed manually in Meteora (recorded as an
+    external close) must NOT be flagged DEPLOY_MISSING."""
+    import time as _t
+
+    store = Store(tmp_path / "state.json")
+    now = int(_t.time())
+    store.record_execution({
+        "ts": now - 120, "type": "deploy", "reason": "autofarm",
+        "position": "POSA", "pool": "POOL1", "ok": True,
+    })
+    # watcher recorded the external close shortly after
+    store.record_execution({
+        "ts": now - 60, "type": "close", "reason": "external",
+        "position": "POSA", "pool": "POOL1", "ok": True,
+    })
+    api = FakeAPI(pools=[], positions=[])  # position gone (user closed it)
+    recon = Reconciler(make_settings(tmp_path), store, api)
+    findings = await recon.reconcile()
+    assert not [f for f in findings if f["code"] == "DEPLOY_MISSING"], (
+        "manual external close must not be flagged as a missing deploy"
+    )

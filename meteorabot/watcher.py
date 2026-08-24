@@ -153,6 +153,21 @@ class PositionWatcher:
         ]
         if stale:
             for a in stale:
+                # The position was tracked (armed) but has vanished on-chain with
+                # no recorded bot close — the user closed it manually in Meteora.
+                # Record an external close so the reconciler does NOT flag it as
+                # DEPLOY_MISSING / REOPEN_DROPPED (the manual-close false positive).
+                try:
+                    self.store.record_execution({
+                        "ts": now,
+                        "type": "close",
+                        "reason": "external",
+                        "position": a,
+                        "pool": (states.get(a) or {}).get("pool", ""),
+                        "ok": True,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("watcher external-close ledger write failed: %s", exc)
                 states.pop(a, None)
             self.store.set("positions", states)
             logger.info("watcher pruned %d ghost state entr(ies)", len(stale))
