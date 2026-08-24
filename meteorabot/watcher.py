@@ -148,10 +148,11 @@ class PositionWatcher:
         open_addrs = {p.position_address for p in open_positions}
         states = self.store.positions_state()
         now = int(time.time())
+        grace = max(60, self.settings.close_detect_grace_sec)
         stale = [
             a for a, st in states.items()
             if a not in open_addrs
-            and now - int(st.get("missing_since") or now) > 5 * 60
+            and now - int(st.get("missing_since") or now) > grace
         ]
         if stale:
             for a in stale:

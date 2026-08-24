@@ -96,6 +96,9 @@ class Settings:
     watcher_interval_sec: int = field(
         default_factory=lambda: int(os.getenv("WATCHER_INTERVAL_SEC", "180"))
     )
+    close_detect_grace_sec: int = field(
+        default_factory=lambda: int(os.getenv("CLOSE_DETECT_GRACE_SEC", "120"))
+    )
     sniper_enabled: bool = field(
         default_factory=lambda: os.getenv("SNIPER_ENABLED", "false").lower()
         == "true"

@@ -244,7 +244,7 @@ class Monitor:
             elif "missing_since" not in st:
                 states[addr] = {**st, "missing_since": now}
                 mutated = True
-        grace = 5 * 60  # prune (and record external close) after 5 min absence
+        grace = max(60, self.settings.close_detect_grace_sec)  # prune (and record external close) after N sec absence
         stale = [
             a for a, st in states.items()
             if a not in live_addrs
