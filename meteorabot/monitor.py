@@ -32,6 +32,27 @@ SL_CONFIRM_WINDOW = "sl_confirm_window"
 SETTLE_SEC = 90  # wait for the data API PnL/PnL-to-settle before trusting TP/SL/Rebalance
 
 
+def record_external_close(store, addr: str, pool: str = "") -> None:
+    """Record a position that vanished on-chain without a recorded bot close.
+
+    The user closed it manually in the DLMM app (or it was closed out-of-band).
+    Recording this lets the reconciler treat it as 'closed externally' — not a
+    'deploy missing / reopen dropped' — so a manual close stops generating
+    self-diagnosis false positives.
+    """
+    try:
+        store.record_execution({
+            "ts": int(time.time()),
+            "type": "close",
+            "reason": "external",
+            "position": addr,
+            "pool": pool,
+            "ok": True,
+        })
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("external-close ledger write failed for %s: %s", addr, exc)
+
+
 class Monitor:
     def __init__(
         self,
@@ -223,7 +244,7 @@ class Monitor:
             elif "missing_since" not in st:
                 states[addr] = {**st, "missing_since": now}
                 mutated = True
-        grace = 30 * 60  # prune only after continuous absence for 30 min
+        grace = 5 * 60  # prune (and record external close) after 5 min absence
         stale = [
             a for a, st in states.items()
             if a not in live_addrs
@@ -232,6 +253,10 @@ class Monitor:
         ]
         if stale:
             for a in stale:
+                # The position was tracked but vanished on-chain with no recorded
+                # bot close -> the user closed it manually. Tell the reconciler
+                # it was an external close (not deploy missing / reopen dropped).
+                record_external_close(self.store, a, (states.get(a) or {}).get("pool", ""))
                 states.pop(a, None)
             mutated = True
         if mutated:

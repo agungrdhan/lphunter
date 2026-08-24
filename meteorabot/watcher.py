@@ -143,13 +143,15 @@ class PositionWatcher:
         )
 
     def _prune_ghosts(self, open_positions: list[Position]) -> None:
+        from .monitor import record_external_close
+
         open_addrs = {p.position_address for p in open_positions}
         states = self.store.positions_state()
         now = int(time.time())
         stale = [
             a for a, st in states.items()
             if a not in open_addrs
-            and now - int(st.get("missing_since") or now) > 30 * 60
+            and now - int(st.get("missing_since") or now) > 5 * 60
         ]
         if stale:
             for a in stale:
@@ -157,17 +159,7 @@ class PositionWatcher:
                 # no recorded bot close — the user closed it manually in Meteora.
                 # Record an external close so the reconciler does NOT flag it as
                 # DEPLOY_MISSING / REOPEN_DROPPED (the manual-close false positive).
-                try:
-                    self.store.record_execution({
-                        "ts": now,
-                        "type": "close",
-                        "reason": "external",
-                        "position": a,
-                        "pool": (states.get(a) or {}).get("pool", ""),
-                        "ok": True,
-                    })
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("watcher external-close ledger write failed: %s", exc)
+                record_external_close(self.store, a, (states.get(a) or {}).get("pool", ""))
                 states.pop(a, None)
             self.store.set("positions", states)
             logger.info("watcher pruned %d ghost state entr(ies)", len(stale))
